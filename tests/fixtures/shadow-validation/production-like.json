@@ -1,0 +1,772 @@
+{
+  "cases": [
+    {
+      "name": "registration valid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 50
+          },
+          "role": {
+            "enum": [
+              "user",
+              "admin"
+            ]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "role"
+        ],
+        "additionalProperties": false
+      },
+      "data": {
+        "id": 1001,
+        "name": "Alice",
+        "role": "admin",
+        "tags": [
+          "php",
+          "json-schema"
+        ]
+      }
+    },
+    {
+      "name": "registration invalid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 50
+          },
+          "role": {
+            "enum": [
+              "user",
+              "admin"
+            ]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "role"
+        ],
+        "additionalProperties": false
+      },
+      "data": {
+        "id": 0,
+        "name": "",
+        "role": "guest",
+        "tags": [
+          "php",
+          "php"
+        ],
+        "extra": true
+      }
+    },
+    {
+      "name": "nested refs valid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "type": "object",
+        "properties": {
+          "customer": {
+            "$ref": "#/definitions/customer"
+          },
+          "shipping": {
+            "$ref": "#/definitions/address"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/lineItem"
+            },
+            "minItems": 1
+          }
+        },
+        "required": [
+          "customer",
+          "shipping",
+          "items"
+        ],
+        "definitions": {
+          "customer": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "tier": {
+                "enum": [
+                  "standard",
+                  "premium"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "tier"
+            ],
+            "additionalProperties": false
+          },
+          "address": {
+            "type": "object",
+            "properties": {
+              "zip": {
+                "type": "string",
+                "pattern": "^[0-9]{5}$"
+              },
+              "country": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 2
+              }
+            },
+            "required": [
+              "zip",
+              "country"
+            ],
+            "additionalProperties": false
+          },
+          "lineItem": {
+            "type": "object",
+            "properties": {
+              "sku": {
+                "type": "string",
+                "minLength": 1
+              },
+              "qty": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "price": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "sku",
+              "qty",
+              "price"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "data": {
+        "customer": {
+          "name": "Koriym",
+          "tier": "premium"
+        },
+        "shipping": {
+          "zip": "10000",
+          "country": "JP"
+        },
+        "items": [
+          {
+            "sku": "A-1",
+            "qty": 2,
+            "price": 9.99
+          }
+        ]
+      }
+    },
+    {
+      "name": "nested refs invalid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "type": "object",
+        "properties": {
+          "customer": {
+            "$ref": "#/definitions/customer"
+          },
+          "shipping": {
+            "$ref": "#/definitions/address"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/lineItem"
+            },
+            "minItems": 1
+          }
+        },
+        "required": [
+          "customer",
+          "shipping",
+          "items"
+        ],
+        "definitions": {
+          "customer": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "tier": {
+                "enum": [
+                  "standard",
+                  "premium"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "tier"
+            ],
+            "additionalProperties": false
+          },
+          "address": {
+            "type": "object",
+            "properties": {
+              "zip": {
+                "type": "string",
+                "pattern": "^[0-9]{5}$"
+              },
+              "country": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 2
+              }
+            },
+            "required": [
+              "zip",
+              "country"
+            ],
+            "additionalProperties": false
+          },
+          "lineItem": {
+            "type": "object",
+            "properties": {
+              "sku": {
+                "type": "string",
+                "minLength": 1
+              },
+              "qty": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "price": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "sku",
+              "qty",
+              "price"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "data": {
+        "customer": {
+          "name": "",
+          "tier": "gold"
+        },
+        "shipping": {
+          "zip": "abc",
+          "country": "Japan"
+        },
+        "items": [
+          {
+            "sku": "",
+            "qty": 0,
+            "price": -1
+          }
+        ]
+      }
+    },
+    {
+      "name": "patternProperties and additionalProperties valid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "type": "object",
+        "patternProperties": {
+          "^x-": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": {
+          "type": "integer"
+        }
+      },
+      "data": {
+        "x-trace": "abc",
+        "count": 3
+      }
+    },
+    {
+      "name": "patternProperties and additionalProperties invalid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "type": "object",
+        "patternProperties": {
+          "^x-": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": {
+          "type": "integer"
+        }
+      },
+      "data": {
+        "x-trace": 3,
+        "count": "three"
+      }
+    },
+    {
+      "name": "dependencies valid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "type": "object",
+        "dependencies": {
+          "credit_card": [
+            "billing_address"
+          ],
+          "shipping": {
+            "properties": {
+              "shipping": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "shipping"
+            ]
+          }
+        }
+      },
+      "data": {
+        "credit_card": 123,
+        "billing_address": "x",
+        "shipping": {}
+      }
+    },
+    {
+      "name": "dependencies invalid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "type": "object",
+        "dependencies": {
+          "credit_card": [
+            "billing_address"
+          ],
+          "shipping": {
+            "properties": {
+              "shipping": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "shipping"
+            ]
+          }
+        }
+      },
+      "data": {
+        "credit_card": 123,
+        "shipping": "not-object"
+      }
+    },
+    {
+      "name": "combinators valid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "type": "object",
+        "allOf": [
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "a",
+                  "b"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "a"
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "b"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "not": {
+          "required": [
+            "forbidden"
+          ]
+        }
+      },
+      "data": {
+        "kind": "a"
+      }
+    },
+    {
+      "name": "combinators invalid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "type": "object",
+        "allOf": [
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "a",
+                  "b"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "a"
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "b"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "not": {
+          "required": [
+            "forbidden"
+          ]
+        }
+      },
+      "data": {
+        "kind": "c",
+        "forbidden": true
+      }
+    },
+    {
+      "name": "deep enum object valid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "enum": [
+          {
+            "a": 1,
+            "b": {
+              "c": [
+                1,
+                "x"
+              ]
+            }
+          },
+          {
+            "a": 2,
+            "b": {
+              "c": []
+            }
+          }
+        ]
+      },
+      "data": {
+        "a": 1,
+        "b": {
+          "c": [
+            1,
+            "x"
+          ]
+        }
+      }
+    },
+    {
+      "name": "deep enum object invalid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "enum": [
+          {
+            "a": 1,
+            "b": {
+              "c": [
+                1,
+                "x"
+              ]
+            }
+          },
+          {
+            "a": 2,
+            "b": {
+              "c": []
+            }
+          }
+        ]
+      },
+      "data": {
+        "a": 1,
+        "b": {
+          "c": [
+            "x",
+            1
+          ]
+        }
+      }
+    },
+    {
+      "name": "tuple items valid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "type": "array",
+        "items": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "additionalItems": false
+      },
+      "data": [
+        1,
+        "x"
+      ]
+    },
+    {
+      "name": "tuple items invalid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "type": "array",
+        "items": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "additionalItems": false
+      },
+      "data": [
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "name": "recursive tree valid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": "integer"
+          },
+          "child": {
+            "$ref": "#"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "additionalProperties": false
+      },
+      "data": {
+        "value": 1,
+        "child": {
+          "value": 2,
+          "child": {
+            "value": 3
+          }
+        }
+      }
+    },
+    {
+      "name": "recursive tree invalid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": "integer"
+          },
+          "child": {
+            "$ref": "#"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "additionalProperties": false
+      },
+      "data": {
+        "value": 1,
+        "child": {
+          "value": "two"
+        }
+      }
+    },
+    {
+      "name": "numeric member names valid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "properties": {
+          "1": {
+            "type": "integer"
+          },
+          "2": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "1",
+          "2"
+        ]
+      },
+      "data": {
+        "1": 10,
+        "2": "x"
+      }
+    },
+    {
+      "name": "numeric member names invalid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "properties": {
+          "1": {
+            "type": "integer"
+          },
+          "2": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "1",
+          "2"
+        ]
+      },
+      "data": {
+        "1": "ten",
+        "2": 2
+      }
+    },
+    {
+      "name": "min and max properties valid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "type": "object",
+        "minProperties": 1,
+        "maxProperties": 2
+      },
+      "data": {
+        "a": 1,
+        "b": 2
+      }
+    },
+    {
+      "name": "min and max properties invalid",
+      "options": {
+        "draft": "draft4"
+      },
+      "schema": {
+        "type": "object",
+        "minProperties": 1,
+        "maxProperties": 2
+      },
+      "data": {
+        "a": 1,
+        "b": 2,
+        "c": 3
+      }
+    }
+  ]
+}

@@ -1,6 +1,6 @@
-# Clean up test artifacts
+# Clean up PHPT test artifacts without deleting PHPUnit tests (*.php)
 clean-tests:
-	rm -f tests/*.diff tests/*.exp tests/*.log tests/*.out tests/*.php tests/*.sh
+	rm -f tests/*.diff tests/*.exp tests/*.log tests/*.out tests/[0-9]*.php tests/*.sh
 
 # Perform a thorough cleanup, including test artifacts and build files
 mrproper: clean clean-tests
@@ -12,10 +12,6 @@ mrproper: clean clean-tests
 # Display information about the extension
 info: $(all_targets)
 	"$(PHP_EXECUTABLE)" -d "extension=$(phplibdir)/$(PHP_PECL_EXTENSION).so" --re "$(PHP_PECL_EXTENSION)"
-
-# Generate package.xml file
-package.xml: php_$(PHP_PECL_EXTENSION).h
-	$(PHP_EXECUTABLE) build-packagexml.php
 
 # Declare phony targets (targets that don't represent files)
 .PHONY: all clean install distclean test prof-gen prof-clean prof-use clean-tests mrproper info

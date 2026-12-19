@@ -1,0 +1,22 @@
+# Keep development and CI files out of PIE source archives (git archive).
+/.github export-ignore
+/.claude export-ignore
+/.idea export-ignore
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/.gitmodules export-ignore
+/AGENTS.md export-ignore
+/CLAUDE.md export-ignore
+/CMakeLists.txt export-ignore
+/JSON-Schema-Test-Suite export-ignore
+/bench.php export-ignore
+/build.sh export-ignore
+/coverage.xml export-ignore
+/phpunit.xml export-ignore
+/run_test_suite.php export-ignore
+/shadow_validate.php export-ignore
+/smoke.php export-ignore
+/soak.php export-ignore
+/Makefile.frag export-ignore
+/src export-ignore
+/tests export-ignore

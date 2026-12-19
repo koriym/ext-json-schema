@@ -50,3 +50,10 @@ composer.lock
 
 # Test clones
 jsonrainbow-tests/
+
+# Local test/cache artifacts
+.DS_Store
+.phpunit.result.cache
+coverage.xml
+pie.phar
+*~

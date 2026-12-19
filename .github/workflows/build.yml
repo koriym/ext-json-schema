@@ -11,7 +11,7 @@ jobs:
 
     strategy:
       matrix:
-        php-version: ['8.1', '8.2', '8.3', '8.4', '8.5']
+        php-version: ['8.1', '8.2', '8.3', '8.4', '8.5', '8.6']
 
     steps:
       - name: Checkout code
@@ -50,14 +50,35 @@ jobs:
         run: php -dextension=./modules/json_schema.so run_test_suite.php
 
       - name: Install Composer dependencies
-        run: composer install --no-progress --ignore-platform-req=ext-json_schema
+        run: composer install --no-progress
+
+      - name: Validate composer.json for PIE
+        run: composer validate --strict
 
       - name: Run PHPUnit tests
         run: php -dextension=./modules/json_schema.so vendor/bin/phpunit
 
+      - name: Verify PIE build
+        if: matrix.php-version == '8.3'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ext-json-schema-pie
+          git archive HEAD | tar -x -C /tmp/ext-json-schema-pie
+          curl -sSL -o pie.phar https://github.com/php/pie/releases/latest/download/pie.phar
+          php pie.phar repository:add path /tmp/ext-json-schema-pie
+          php pie.phar build 'koriym/json-schema:*@dev'
+          module=$(find -L "$HOME/.pie" /tmp/ext-json-schema-pie -name json_schema.so | head -n 1)
+          test -n "$module"
+          php -d "extension=$module" smoke.php
+          php -d "extension=$module" run_test_suite.php | tail -n 8
+
       - name: Run quick benchmark
         if: matrix.php-version == '8.3'
         run: composer bench:quick
+
+      - name: Run production-like soak test
+        if: matrix.php-version == '8.3'
+        run: composer soak:quick
 
       - name: Run PHPUnit tests with coverage
         if: matrix.php-version == '8.3'

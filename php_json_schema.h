@@ -13,7 +13,7 @@
 extern zend_module_entry json_schema_module_entry;
 #define phpext_json_schema_ptr &json_schema_module_entry
 
-#define PHP_JSON_SCHEMA_VERSION "1.0.0"
+#define PHP_JSON_SCHEMA_VERSION "0.1.0"
 #define PHP_JSON_SCHEMA_EXTNAME "json_schema"
 
 #ifdef PHP_WIN32

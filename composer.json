@@ -1,9 +1,15 @@
 {
-    "name": "koriym/ext-json-schema",
-    "description": "Adapter for using PECL json_schema extension with jsonrainbow/json-schema API compatibility",
-    "type": "library",
+    "name": "koriym/json-schema",
+    "description": "High-performance JSON Schema validator (Draft-04/06/07) for PHP as a native extension",
+    "type": "php-ext",
+    "php-ext": {
+        "extension-name": "json_schema",
+        "support-zts": true,
+        "support-nts": true,
+        "os-families-exclude": ["windows"]
+    },
     "license": "MIT",
-    "keywords": ["json-schema", "pecl"],
+    "keywords": ["json", "schema", "validator", "json-schema", "pie"],
     "homepage": "https://github.com/koriym/ext-json-schema",
     "authors": [
         {
@@ -12,22 +18,19 @@
         }
     ],
     "require": {
-        "php": "^8.1",
-        "ext-json_schema": "*"
+        "php": ">=8.1,<8.7"
     },
     "require-dev": {
         "justinrainbow/json-schema": "^5.2",
         "phpunit/phpunit": "^10.0"
     },
     "suggest": {
-        "justinrainbow/json-schema": "Required for ValidatorAdapter that extends BaseConstraint"
-    },
-    "autoload": {
-        "files": [
-            "src/JsonSchema/ValidatorAdapter.php"
-        ]
+        "justinrainbow/json-schema": "Required for the legacy ValidatorAdapter that extends BaseConstraint"
     },
     "autoload-dev": {
+        "files": [
+            "src/JsonSchema/ValidatorAdapter.php"
+        ],
         "psr-4": {
             "JsonSchema\\Tests\\": "tests/"
         }
@@ -38,6 +41,8 @@
     "scripts": {
         "bench:quick": "php bench.php --quick",
         "shadow-validate": "php shadow_validate.php",
+        "soak": "php soak.php",
+        "soak:quick": "php soak.php --quick",
         "test": "phpunit",
         "test-suite": "php run_test_suite.php"
     }

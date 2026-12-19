@@ -14,7 +14,7 @@ use PHPUnit\Framework\TestCase;
 use JsonSchema\Constraints\BaseConstraint;
 
 /**
- * Test PECL ext-json-schema against JSON Schema Test Suite
+ * Test the json_schema extension against JSON Schema Test Suite
  * Same methodology as jsonrainbow/json-schema's JsonSchemaTestSuiteTest
  */
 class PeclJsonSchemaTestSuiteTest extends TestCase
@@ -34,14 +34,14 @@ class PeclJsonSchemaTestSuiteTest extends TestCase
         bool $optional
     ): void {
         if (!extension_loaded('json_schema')) {
-            $this->markTestSkipped('PECL json_schema extension not loaded');
+            $this->markTestSkipped('json_schema extension not loaded');
         }
 
-        // Convert schema to array for PECL extension
+        // Convert schema to array for extension
         $schemaArray = $this->toArray($schema);
 
         // PHPUnit's data provider serializes/deserializes objects, which creates
-        // objects that are equal (==) but not identical (===). The PECL extension
+        // objects that are equal (==) but not identical (===). The extension
         // is sensitive to this difference. Reconstitute data via JSON to get fresh objects.
         $data = json_decode(json_encode($data));
 
