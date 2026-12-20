@@ -10,6 +10,7 @@ jobs:
     runs-on: ubuntu-latest
 
     strategy:
+      fail-fast: false
       matrix:
         php-version: ['8.1', '8.2', '8.3', '8.4', '8.5', '8.6']
 
@@ -66,11 +67,23 @@ jobs:
           git archive HEAD | tar -x -C /tmp/ext-json-schema-pie
           curl -sSL -o pie.phar https://github.com/php/pie/releases/latest/download/pie.phar
           php pie.phar repository:add path /tmp/ext-json-schema-pie
-          php pie.phar build 'koriym/json-schema:*@dev'
-          module=$(find -L "$HOME/.pie" /tmp/ext-json-schema-pie -name json_schema.so | head -n 1)
-          test -n "$module"
+          php pie.phar build --no-ansi 'koriym/json-schema:*@dev' | tee /tmp/pie-build.log
+          module=$(sed -n 's/^Build complete: //p' /tmp/pie-build.log | tail -n 1)
+          if [ -z "$module" ] || [ ! -f "$module" ]; then
+            for dir in "${XDG_CONFIG_HOME:-$HOME/.config}/pie" "$HOME/.pie" /tmp/ext-json-schema-pie; do
+              if [ -d "$dir" ]; then
+                found=$(find -L "$dir" -name json_schema.so | head -n 1 || true)
+                if [ -n "$found" ]; then
+                  module="$found"
+                  break
+                fi
+              fi
+            done
+          fi
+          test -f "$module"
           php -d "extension=$module" smoke.php
-          php -d "extension=$module" run_test_suite.php | tail -n 8
+          php -d "extension=$module" run_test_suite.php > /tmp/pie-suite.log
+          tail -n 8 /tmp/pie-suite.log
 
       - name: Run quick benchmark
         if: matrix.php-version == '8.3'
