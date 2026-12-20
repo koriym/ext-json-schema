@@ -1,7 +1,7 @@
 /*
  * JSON Schema Validator for PHP
  *
- * A PECL extension that provides JSON Schema validation functionality.
+ * A PHP extension that provides JSON Schema validation functionality.
  * Based on the API design of jsonrainbow/json-schema.
  */
 
@@ -36,7 +36,7 @@ typedef struct _json_schema_validator_object {
 } json_schema_validator_object;
 
 static inline json_schema_validator_object *json_schema_validator_from_obj(zend_object *obj) {
-    return (json_schema_validator_object *)((char *)(obj) - XtOffsetOf(json_schema_validator_object, std));
+    return (json_schema_validator_object *)((char *)(obj) - offsetof(json_schema_validator_object, std));
 }
 
 #define Z_JSON_SCHEMA_VALIDATOR_P(zv) json_schema_validator_from_obj(Z_OBJ_P(zv))
@@ -74,6 +74,47 @@ static void json_schema_validator_free_object(zend_object *obj)
         zend_string_release(intern->base_uri);
     }
     zend_object_std_dtor(&intern->std);
+}
+
+static HashTable *json_schema_validator_get_gc(zend_object *obj, zval **table, int *n)
+{
+    json_schema_validator_object *intern = json_schema_validator_from_obj(obj);
+    zend_get_gc_buffer *gc_buffer = zend_get_gc_buffer_create();
+
+    zend_get_gc_buffer_add_zval(gc_buffer, &intern->errors);
+    if (Z_TYPE(intern->ref_resolver) != IS_UNDEF) {
+        zend_get_gc_buffer_add_zval(gc_buffer, &intern->ref_resolver);
+    }
+    zend_get_gc_buffer_use(gc_buffer, table, n);
+
+    if (obj->properties || obj->ce->default_properties_count > 0) {
+        return zend_std_get_properties(obj);
+    }
+
+    return NULL;
+}
+
+static zend_object *json_schema_validator_clone_obj(zend_object *old_obj)
+{
+    json_schema_validator_object *old_intern = json_schema_validator_from_obj(old_obj);
+    zend_object *new_obj = json_schema_validator_create_object(old_obj->ce);
+    json_schema_validator_object *new_intern = json_schema_validator_from_obj(new_obj);
+
+    new_intern->check_mode = old_intern->check_mode;
+
+    zval_ptr_dtor(&new_intern->errors);
+    ZVAL_COPY(&new_intern->errors, &old_intern->errors);
+
+    if (Z_TYPE(old_intern->ref_resolver) != IS_UNDEF) {
+        ZVAL_COPY(&new_intern->ref_resolver, &old_intern->ref_resolver);
+    }
+    if (old_intern->base_uri) {
+        new_intern->base_uri = zend_string_copy(old_intern->base_uri);
+    }
+
+    zend_objects_clone_members(new_obj, old_obj);
+
+    return new_obj;
 }
 
 /* Map error code to constraint name string (jsonrainbow compatible) */
@@ -178,12 +219,17 @@ static void errors_to_array(json_schema_context *ctx, zval *errors_array)
 
 static void apply_context_options(json_schema_context *ctx, zval *options)
 {
-    if (!options || Z_TYPE_P(options) != IS_ARRAY) {
+    if (!options) {
+        return;
+    }
+    ZVAL_DEREF(options);
+    if (Z_TYPE_P(options) != IS_ARRAY) {
         return;
     }
 
     zval *resolver = zend_hash_str_find(Z_ARRVAL_P(options), "resolver", sizeof("resolver") - 1);
     if (resolver) {
+        ZVAL_DEREF(resolver);
         if (Z_TYPE_P(resolver) != IS_NULL && !zend_is_callable(resolver, 0, NULL)) {
             zend_throw_exception(zend_ce_type_error, "options['resolver'] must be callable or null", 0);
             return;
@@ -192,17 +238,37 @@ static void apply_context_options(json_schema_context *ctx, zval *options)
     }
 
     zval *base_uri = zend_hash_str_find(Z_ARRVAL_P(options), "baseUri", sizeof("baseUri") - 1);
-    if (base_uri && Z_TYPE_P(base_uri) == IS_STRING) {
-        json_schema_context_set_base_uri(ctx, Z_STR_P(base_uri));
+    if (base_uri) {
+        ZVAL_DEREF(base_uri);
+        if (Z_TYPE_P(base_uri) == IS_NULL) {
+            json_schema_context_set_base_uri(ctx, NULL);
+        } else if (Z_TYPE_P(base_uri) == IS_STRING) {
+            json_schema_context_set_base_uri(ctx, Z_STR_P(base_uri));
+        } else {
+            zend_throw_exception(zend_ce_type_error, "options['baseUri'] must be string or null", 0);
+            return;
+        }
     }
 
     zval *draft = zend_hash_str_find(Z_ARRVAL_P(options), "draft", sizeof("draft") - 1);
-    if (draft && Z_TYPE_P(draft) == IS_STRING) {
-        json_schema_context_set_draft(ctx, Z_STR_P(draft));
+    if (draft) {
+        ZVAL_DEREF(draft);
+        if (Z_TYPE_P(draft) == IS_NULL) {
+            json_schema_context_set_draft(ctx, NULL);
+        } else if (Z_TYPE_P(draft) == IS_STRING) {
+            if (!json_schema_context_set_draft(ctx, Z_STR_P(draft))) {
+                zend_throw_exception(zend_ce_value_error,
+                    "options['draft'] must be one of draft4, draft6, draft7 (or 4, 6, 7)", 0);
+                return;
+            }
+        } else {
+            zend_throw_exception(zend_ce_type_error, "options['draft'] must be string or null", 0);
+            return;
+        }
     }
 }
 
-/* {{{ proto void JsonSchema\Validator::__construct(int $checkMode = Constraint::CHECK_MODE_NORMAL) */
+/* {{{ proto void JsonSchema\Ext\Validator::__construct(int $checkMode = Constraint::CHECK_MODE_NORMAL) */
 PHP_METHOD(JsonSchema_Validator, __construct)
 {
     zend_long check_mode = JSON_SCHEMA_CHECK_MODE_NORMAL;
@@ -217,33 +283,34 @@ PHP_METHOD(JsonSchema_Validator, __construct)
 }
 /* }}} */
 
-/* {{{ proto bool JsonSchema\Validator::validate(mixed $data, mixed $schema, int $checkMode = null)
+/* {{{ proto bool JsonSchema\Ext\Validator::validate(mixed $data, mixed $schema, ?int $checkMode = null, array $options = [])
    Validates data against a JSON Schema */
 PHP_METHOD(JsonSchema_Validator, validate)
 {
     zval *data;
     zval *schema;
-    zval *check_mode_param = NULL;
+    zend_long check_mode = 0;
+    bool check_mode_is_null = true;
     zval *options = NULL;
-    zend_long check_mode = -1;
 
     ZEND_PARSE_PARAMETERS_START(2, 4)
         Z_PARAM_ZVAL(data)
         Z_PARAM_ZVAL(schema)
         Z_PARAM_OPTIONAL
-        Z_PARAM_ZVAL(check_mode_param)
+        Z_PARAM_LONG_OR_NULL(check_mode, check_mode_is_null)
         Z_PARAM_ZVAL(options)
     ZEND_PARSE_PARAMETERS_END();
 
     json_schema_validator_object *intern = Z_JSON_SCHEMA_VALIDATOR_P(ZEND_THIS);
 
     /* Use instance check_mode if not specified */
-    if (!check_mode_param || Z_TYPE_P(check_mode_param) == IS_NULL) {
+    if (check_mode_is_null) {
         check_mode = intern->check_mode;
-    } else {
-        check_mode = zval_get_long(check_mode_param);
     }
 
+    if (options) {
+        ZVAL_DEREF(options);
+    }
     if (options && Z_TYPE_P(options) != IS_ARRAY) {
         zend_throw_exception(zend_ce_type_error, "options must be an array", 0);
         return;
@@ -271,8 +338,14 @@ PHP_METHOD(JsonSchema_Validator, validate)
 
     /* Perform validation */
     int result = json_schema_validate(data, schema, ctx);
+    if (EG(exception)) {
+        json_schema_context_free(ctx);
+        RETURN_THROWS();
+    }
 
-    /* Convert errors to PHP array */
+    /* Replace errors after validation so re-entrant resolver calls do not pollute this result */
+    zval_ptr_dtor(&intern->errors);
+    array_init(&intern->errors);
     errors_to_array(ctx, &intern->errors);
 
     /* Check for exception mode */
@@ -290,7 +363,7 @@ PHP_METHOD(JsonSchema_Validator, validate)
 }
 /* }}} */
 
-/* {{{ proto bool JsonSchema\Validator::isValid()
+/* {{{ proto bool JsonSchema\Ext\Validator::isValid()
    Returns whether the last validation was valid */
 PHP_METHOD(JsonSchema_Validator, isValid)
 {
@@ -302,7 +375,7 @@ PHP_METHOD(JsonSchema_Validator, isValid)
 }
 /* }}} */
 
-/* {{{ proto array JsonSchema\Validator::getErrors()
+/* {{{ proto array JsonSchema\Ext\Validator::getErrors()
    Returns the validation errors from the last validation */
 PHP_METHOD(JsonSchema_Validator, getErrors)
 {
@@ -314,7 +387,7 @@ PHP_METHOD(JsonSchema_Validator, getErrors)
 }
 /* }}} */
 
-/* {{{ proto void JsonSchema\Validator::reset()
+/* {{{ proto void JsonSchema\Ext\Validator::reset()
    Resets the validator state */
 PHP_METHOD(JsonSchema_Validator, reset)
 {
@@ -327,7 +400,7 @@ PHP_METHOD(JsonSchema_Validator, reset)
 }
 /* }}} */
 
-/* {{{ proto int JsonSchema\Validator::getCheckMode()
+/* {{{ proto int JsonSchema\Ext\Validator::getCheckMode()
    Returns the current check mode */
 PHP_METHOD(JsonSchema_Validator, getCheckMode)
 {
@@ -339,7 +412,7 @@ PHP_METHOD(JsonSchema_Validator, getCheckMode)
 }
 /* }}} */
 
-/* {{{ proto void JsonSchema\Validator::setCheckMode(int $checkMode)
+/* {{{ proto void JsonSchema\Ext\Validator::setCheckMode(int $checkMode)
    Sets the check mode */
 PHP_METHOD(JsonSchema_Validator, setCheckMode)
 {
@@ -354,7 +427,7 @@ PHP_METHOD(JsonSchema_Validator, setCheckMode)
 }
 /* }}} */
 
-/* {{{ proto void JsonSchema\Validator::setRefResolver(?callable $resolver)
+/* {{{ proto void JsonSchema\Ext\Validator::setRefResolver(?callable $resolver)
    Sets the external $ref resolver callback */
 PHP_METHOD(JsonSchema_Validator, setRefResolver)
 {
@@ -373,6 +446,9 @@ PHP_METHOD(JsonSchema_Validator, setRefResolver)
     }
 
     /* Set new resolver if callable */
+    if (resolver) {
+        ZVAL_DEREF(resolver);
+    }
     if (resolver && Z_TYPE_P(resolver) != IS_NULL) {
         if (!zend_is_callable(resolver, 0, NULL)) {
             zend_throw_exception(zend_ce_type_error, "Resolver must be callable or null", 0);
@@ -383,7 +459,7 @@ PHP_METHOD(JsonSchema_Validator, setRefResolver)
 }
 /* }}} */
 
-/* {{{ proto void JsonSchema\Validator::setBaseUri(?string $baseUri)
+/* {{{ proto void JsonSchema\Ext\Validator::setBaseUri(?string $baseUri)
    Sets the base URI for relative $ref resolution */
 PHP_METHOD(JsonSchema_Validator, setBaseUri)
 {
@@ -429,6 +505,9 @@ PHP_FUNCTION(json_schema_validate)
         Z_PARAM_ZVAL(options)
     ZEND_PARSE_PARAMETERS_END();
 
+    if (options) {
+        ZVAL_DEREF(options);
+    }
     if (options && Z_TYPE_P(options) != IS_ARRAY) {
         zend_throw_exception(zend_ce_type_error, "options must be an array", 0);
         return;
@@ -441,6 +520,15 @@ PHP_FUNCTION(json_schema_validate)
         RETURN_THROWS();
     }
     int result = json_schema_validate(data, schema, ctx);
+    if (EG(exception)) {
+        json_schema_context_free(ctx);
+        RETURN_THROWS();
+    }
+    if (!result && (check_mode & JSON_SCHEMA_CHECK_MODE_EXCEPTIONS)) {
+        json_schema_context_free(ctx);
+        zend_throw_exception(json_schema_exception_ce, "JSON Schema validation failed", 0);
+        RETURN_THROWS();
+    }
     json_schema_context_free(ctx);
 
     RETURN_BOOL(result);
@@ -464,6 +552,9 @@ PHP_FUNCTION(json_schema_validate_with_errors)
         Z_PARAM_ZVAL(options)
     ZEND_PARSE_PARAMETERS_END();
 
+    if (options) {
+        ZVAL_DEREF(options);
+    }
     if (options && Z_TYPE_P(options) != IS_ARRAY) {
         zend_throw_exception(zend_ce_type_error, "options must be an array", 0);
         return;
@@ -476,6 +567,15 @@ PHP_FUNCTION(json_schema_validate_with_errors)
         RETURN_THROWS();
     }
     int result = json_schema_validate(data, schema, ctx);
+    if (EG(exception)) {
+        json_schema_context_free(ctx);
+        RETURN_THROWS();
+    }
+    if (!result && (check_mode & JSON_SCHEMA_CHECK_MODE_EXCEPTIONS)) {
+        json_schema_context_free(ctx);
+        zend_throw_exception(json_schema_exception_ce, "JSON Schema validation failed", 0);
+        RETURN_THROWS();
+    }
 
     array_init(return_value);
     add_assoc_bool(return_value, "valid", result);
@@ -506,6 +606,9 @@ PHP_FUNCTION(json_schema_get_errors)
         Z_PARAM_ZVAL(options)
     ZEND_PARSE_PARAMETERS_END();
 
+    if (options) {
+        ZVAL_DEREF(options);
+    }
     if (options && Z_TYPE_P(options) != IS_ARRAY) {
         zend_throw_exception(zend_ce_type_error, "options must be an array", 0);
         return;
@@ -517,7 +620,16 @@ PHP_FUNCTION(json_schema_get_errors)
         json_schema_context_free(ctx);
         RETURN_THROWS();
     }
-    json_schema_validate(data, schema, ctx);
+    int result = json_schema_validate(data, schema, ctx);
+    if (EG(exception)) {
+        json_schema_context_free(ctx);
+        RETURN_THROWS();
+    }
+    if (!result && (check_mode & JSON_SCHEMA_CHECK_MODE_EXCEPTIONS)) {
+        json_schema_context_free(ctx);
+        zend_throw_exception(json_schema_exception_ce, "JSON Schema validation failed", 0);
+        RETURN_THROWS();
+    }
 
     array_init(return_value);
     errors_to_array(ctx, return_value);
@@ -569,21 +681,21 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_json_schema_validate, 0, 2, _IS_BOOL, 0)
     ZEND_ARG_TYPE_INFO(0, data, IS_MIXED, 0)
     ZEND_ARG_TYPE_INFO(0, schema, IS_MIXED, 0)
-    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, checkMode, IS_LONG, 0, "0")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, checkMode, IS_LONG, 0, "1")
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_json_schema_validate_with_errors, 0, 2, IS_ARRAY, 0)
     ZEND_ARG_TYPE_INFO(0, data, IS_MIXED, 0)
     ZEND_ARG_TYPE_INFO(0, schema, IS_MIXED, 0)
-    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, checkMode, IS_LONG, 0, "0")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, checkMode, IS_LONG, 0, "1")
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_json_schema_get_errors, 0, 2, IS_ARRAY, 0)
     ZEND_ARG_TYPE_INFO(0, data, IS_MIXED, 0)
     ZEND_ARG_TYPE_INFO(0, schema, IS_MIXED, 0)
-    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, checkMode, IS_LONG, 0, "0")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, checkMode, IS_LONG, 0, "1")
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
 ZEND_END_ARG_INFO()
 
@@ -620,14 +732,16 @@ PHP_MINIT_FUNCTION(json_schema)
 {
     zend_class_entry ce;
 
-    /* Register JsonSchema\Validator class */
-    INIT_NS_CLASS_ENTRY(ce, "JsonSchema", "Validator", json_schema_validator_methods);
+    /* Register JsonSchema\Ext\Validator class (JsonSchema\Validator is left to justinrainbow/json-schema) */
+    INIT_NS_CLASS_ENTRY(ce, "JsonSchema\\Ext", "Validator", json_schema_validator_methods);
     json_schema_validator_ce = zend_register_internal_class(&ce);
     json_schema_validator_ce->create_object = json_schema_validator_create_object;
 
     memcpy(&json_schema_validator_handlers, &std_object_handlers, sizeof(zend_object_handlers));
-    json_schema_validator_handlers.offset = XtOffsetOf(json_schema_validator_object, std);
+    json_schema_validator_handlers.offset = offsetof(json_schema_validator_object, std);
     json_schema_validator_handlers.free_obj = json_schema_validator_free_object;
+    json_schema_validator_handlers.get_gc = json_schema_validator_get_gc;
+    json_schema_validator_handlers.clone_obj = json_schema_validator_clone_obj;
 
     /* Register Validator ERROR_* constants for jsonrainbow/json-schema compatibility */
     zend_declare_class_constant_long(json_schema_validator_ce, "ERROR_NONE", sizeof("ERROR_NONE") - 1, 0x00000000);

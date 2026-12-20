@@ -18,14 +18,14 @@
 /* Maximum path segments for lazy path evaluation */
 #define JSON_SCHEMA_MAX_PATH_SEGMENTS 256
 
-/* Maximum $ref resolution stack for cycle detection */
-#define JSON_SCHEMA_MAX_REF_DEPTH 64
-
 /* Draft selection for id/$id handling */
 #define JSON_SCHEMA_DRAFT_AUTO 0
 #define JSON_SCHEMA_DRAFT_04   4
 #define JSON_SCHEMA_DRAFT_06   6
 #define JSON_SCHEMA_DRAFT_07   7
+
+/* Maximum container nesting compared by enum, const and uniqueItems (json_decode's default depth) */
+#define JSON_SCHEMA_MAX_COMPARE_DEPTH 512
 
 /* ============================================================================
  * Data Structures
@@ -49,7 +49,6 @@ typedef struct _json_schema_context {
     json_schema_error *errors;
     json_schema_error *errors_tail;
     int error_count;
-    HashTable *definitions;              /* For $ref resolution */
     zval *root_schema;                   /* Root schema for $ref resolution */
 
     /* Recursion depth tracking */
@@ -61,20 +60,21 @@ typedef struct _json_schema_context {
     int path_depth;                           /* Current path depth */
     int path_capacity;                        /* Allocated capacity */
 
-    /* $ref cycle detection */
-    zend_string **ref_stack;             /* Stack of $ref URIs being resolved */
-    int ref_stack_depth;                 /* Current $ref stack depth */
-    int ref_stack_capacity;              /* Allocated capacity */
-
     /* External $ref resolution */
     zval ref_resolver;                   /* PHP callback for external refs */
     zend_string *base_uri;               /* Base URI for relative refs */
     HashTable *resolved_schemas;         /* Cache of resolved external schemas */
+    HashTable *unresolved_schemas;       /* URIs that failed to resolve in this validation */
 
     /* Draft and $ref registry */
     int draft;                           /* Draft mode for id/$id semantics */
     HashTable *schema_base_uris;         /* schema zval pointer -> base URI */
     HashTable *schema_uri_map;           /* canonical URI/anchor -> schema zval pointer */
+
+    zval schema_copy;                    /* Array-only copy of the root schema; owns ctx->root_schema when set */
+
+    /* First error that fails the validation regardless of combinators, which truncate the error list */
+    json_schema_error *fatal_error;
 } json_schema_context;
 
 /* ============================================================================
@@ -149,15 +149,16 @@ void json_schema_context_pop_path(json_schema_context *ctx);
 /* External $ref resolver */
 void json_schema_context_set_resolver(json_schema_context *ctx, zval *resolver);
 void json_schema_context_set_base_uri(json_schema_context *ctx, zend_string *base_uri);
-void json_schema_context_set_draft(json_schema_context *ctx, zend_string *draft);
+int json_schema_context_set_draft(json_schema_context *ctx, zend_string *draft);
 
 /* ============================================================================
  * Utility functions
  * ========================================================================== */
 
 int json_schema_is_type(zval *data, const char *type);
-int json_schema_values_equal(zval *a, zval *b);
+/* Returns 1 if equal, 0 if not, -1 if nesting exceeds JSON_SCHEMA_MAX_COMPARE_DEPTH */
+int json_schema_values_equal(zval *a, zval *b, int depth);
 zend_string *json_schema_get_type_name(zval *data);
-int json_schema_coerce_type(zval *data, const char *target_type);
+int json_schema_coerce_type(zval *data, const char *target_type, zval *out);
 
 #endif /* JSON_SCHEMA_VALIDATOR_H */

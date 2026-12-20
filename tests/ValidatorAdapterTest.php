@@ -281,7 +281,7 @@ class ValidatorAdapterTest extends TestCase
     public function testIsPeclAcceleratedReturnsTrue(): void
     {
         if (!extension_loaded('json_schema')) {
-            $this->markTestSkipped('PECL json_schema extension not loaded');
+            $this->markTestSkipped('json_schema extension not loaded');
         }
 
         $validator = new $this->validatorClass();
@@ -397,5 +397,27 @@ class ValidatorAdapterTest extends TestCase
 
         $validator->validate($data, $schema);
         $this->assertTrue($validator->isValid());
+    }
+
+    public function testValidateRespectsDisableFormatCheckMode(): void
+    {
+        $validator = new $this->validatorClass();
+        $data = json_decode('{"email": "not-an-email"}');
+        $schema = json_decode('{"type": "object", "properties": {"email": {"type": "string", "format": "email"}}}');
+
+        $validator->validate($data, $schema, \JsonSchema\Constraints\Constraint::CHECK_MODE_DISABLE_FORMAT);
+        $this->assertTrue($validator->isValid());
+    }
+
+    public function testCoerceMutatesValueByReference(): void
+    {
+        $validator = new $this->validatorClass();
+        $data = json_decode('{"age": "42"}');
+        $schema = json_decode('{"type": "object", "properties": {"age": {"type": "integer"}}}');
+
+        $result = $validator->coerce($data, $schema);
+        $this->assertEquals($this->validatorClass::ERROR_NONE, $result);
+        $this->assertTrue($validator->isValid());
+        $this->assertSame(42, $data->age);
     }
 }

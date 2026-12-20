@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-ext-json-schema is a PECL extension providing high-performance JSON Schema validation for PHP. It includes:
+ext-json-schema is a PHP extension (installable via PIE) providing high-performance JSON Schema validation for PHP. It includes:
 - Native C implementation (`json_schema.c`, `validator.c`)
-- PHP compatibility layer for jsonrainbow/json-schema API (`src/JsonSchema/`)
+- Legacy PHP compatibility adapter for jsonrainbow/json-schema API (`src/JsonSchema/`)
 
 ## Build Commands
 
@@ -35,7 +35,7 @@ make test TESTS=tests/001-basic.phpt
 # PHPUnit tests (PHP adapter layer)
 composer test
 
-# JSON Schema Test Suite (2178 tests)
+# JSON Schema Test Suite (2365 tests)
 composer test-suite
 # or
 php run_test_suite.php
@@ -47,18 +47,17 @@ USE_ZEND_ALLOC=0 ZEND_DONT_UNLOAD_MODULES=1 make test TESTS=tests/*.phpt TEST_PH
 ## Architecture
 
 ### C Extension Layer
-- `json_schema.c` - PHP extension entry point, class definitions (`JsonSchema\Validator`), procedural API (`json_schema_validate()`, `json_schema_get_errors()`)
+- `json_schema.c` - PHP extension entry point, class definitions (`JsonSchema\Ext\Validator`), procedural API (`json_schema_validate()`, `json_schema_validate_with_errors()`, `json_schema_get_errors()`)
 - `validator.c` / `validator.h` - Core validation logic for all JSON Schema keywords
 - `php_json_schema.h` - Extension header with constants and error codes
 
 ### PHP Compatibility Layer
-- `src/JsonSchema/ValidatorAdapter.php` - Extends jsonrainbow's `BaseConstraint`, uses PECL for validation
+- `src/JsonSchema/ValidatorAdapter.php` - Extends jsonrainbow's `BaseConstraint`, uses the native extension for validation
 - `src/JsonSchema/Constraints/Constraint.php` - Check mode constants matching jsonrainbow API
-- `src/JsonSchema/Validator.php` - Bridge file for autoloading
 
-### Two APIs
+### APIs
 1. **Procedural**: `json_schema_validate($data, $schema)` - returns bool
-2. **OOP**: `new \JsonSchema\Validator()` with `validate()`, `isValid()`, `getErrors()`
+2. **OOP**: `new \JsonSchema\Ext\Validator()` with `validate()`, `isValid()`, `getErrors()`
 3. **Adapter**: `new \JsonSchema\ValidatorAdapter()` - drop-in replacement for jsonrainbow/json-schema
 
 ## Test Structure

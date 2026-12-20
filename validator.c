@@ -12,6 +12,14 @@
 #include <math.h>
 #include <ctype.h>
 #include <stdint.h>
+#include <errno.h>
+#include <stdlib.h>
+#ifdef PHP_WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
 
 /* Path segment structure (opaque in header) */
 struct _json_schema_path_segment {
@@ -120,22 +128,70 @@ static zend_string *uri_directory(zend_string *base_doc)
         return json_schema_empty_string();
     }
 
+    size_t search_start = 0;
+    size_t scheme_len = 0;
+
+    if (uri_has_scheme(s, end)) {
+        const char *colon = memchr(s, ':', end);
+        scheme_len = (size_t)(colon - s) + 1;
+
+        if (scheme_len + 2 <= end && s[scheme_len] == '/' && s[scheme_len + 1] == '/') {
+            /* URI has an authority component: the path starts at the next slash. */
+            size_t path_start = scheme_len + 2;
+            while (path_start < end && s[path_start] != '/') {
+                path_start++;
+            }
+
+            if (path_start == end) {
+                /* Authority present with an empty path: merge with "/" per RFC 3986 §5.2.3. */
+                smart_str out = {0};
+                smart_str_appendl(&out, s, end);
+                smart_str_appendc(&out, '/');
+                smart_str_0(&out);
+                return smart_str_extract(&out);
+            }
+
+            search_start = path_start;
+        } else {
+            search_start = scheme_len;
+        }
+    }
+
     const char *slash = NULL;
-    for (size_t i = 0; i < end; i++) {
+    for (size_t i = search_start; i < end; i++) {
         if (s[i] == '/') {
             slash = s + i;
         }
     }
 
     if (!slash) {
-        if (uri_has_scheme(s, end)) {
-            const char *colon = memchr(s, ':', end);
-            return zend_string_init(s, (size_t)(colon - s) + 1, 0);
+        if (scheme_len > 0) {
+            return zend_string_init(s, scheme_len, 0);
         }
         return json_schema_empty_string();
     }
 
     return zend_string_init(s, (size_t)(slash - s) + 1, 0);
+}
+
+static void smart_str_remove_last_segment(smart_str *out)
+{
+    if (!out->s || ZSTR_LEN(out->s) == 0) {
+        return;
+    }
+    size_t len = ZSTR_LEN(out->s);
+    char *buf = ZSTR_VAL(out->s);
+    size_t i = len;
+    while (i > 0 && buf[i - 1] != '/') {
+        i--;
+    }
+    if (i == 0) {
+        len = 0;
+    } else {
+        len = i - 1;
+    }
+    out->s->len = len;
+    buf[len] = '\0';
 }
 
 static zend_string *uri_remove_dot_segments(zend_string *uri)
@@ -165,63 +221,62 @@ static zend_string *uri_remove_dot_segments(zend_string *uri)
         return zend_string_copy(uri);
     }
 
-    int absolute = s[path_start] == '/';
-    int trailing_slash = s[path_end - 1] == '/';
     smart_str out = {0};
+    const char *in = s + path_start;
+    size_t in_len = path_end - path_start;
+    static const char slash[] = "/";
 
-    smart_str_appendl(&out, s, path_start);
-    if (absolute) {
-        smart_str_appendc(&out, '/');
-    }
-
-    const char *segments[256];
-    size_t seg_lens[256];
-    int seg_count = 0;
-    size_t i = path_start + (absolute ? 1 : 0);
-
-    while (i <= path_end) {
-        size_t start = i;
-        while (i < path_end && s[i] != '/') {
-            i++;
-        }
-        size_t seg_len = i - start;
-
-        if (seg_len == 0 || (seg_len == 1 && s[start] == '.')) {
-            /* skip */
-        } else if (seg_len == 2 && s[start] == '.' && s[start + 1] == '.') {
-            if (seg_count > 0) {
-                seg_count--;
-            } else if (!absolute && seg_count < 256) {
-                segments[seg_count] = s + start;
-                seg_lens[seg_count] = seg_len;
-                seg_count++;
+    while (in_len > 0) {
+        if (in_len >= 3 && memcmp(in, "../", 3) == 0) {
+            in += 3;
+            in_len -= 3;
+        } else if (in_len >= 2 && memcmp(in, "./", 2) == 0) {
+            in += 2;
+            in_len -= 2;
+        } else if (in_len >= 3 && memcmp(in, "/./", 3) == 0) {
+            in += 2;
+            in_len -= 2;
+        } else if (in_len == 2 && memcmp(in, "/.", 2) == 0) {
+            in = slash;
+            in_len = 1;
+        } else if (in_len >= 4 && memcmp(in, "/../", 4) == 0) {
+            in += 3;
+            in_len -= 3;
+            smart_str_remove_last_segment(&out);
+        } else if (in_len == 3 && memcmp(in, "/..", 3) == 0) {
+            in = slash;
+            in_len = 1;
+            smart_str_remove_last_segment(&out);
+        } else if (in_len == 1 && in[0] == '.') {
+            in_len = 0;
+        } else if (in_len == 2 && memcmp(in, "..", 2) == 0) {
+            in_len = 0;
+        } else {
+            size_t seg_len = 0;
+            if (in[0] == '/') {
+                seg_len = 1;
             }
-        } else if (seg_count < 256) {
-            segments[seg_count] = s + start;
-            seg_lens[seg_count] = seg_len;
-            seg_count++;
+            while (seg_len < in_len && in[seg_len] != '/') {
+                seg_len++;
+            }
+            smart_str_appendl(&out, in, seg_len);
+            in += seg_len;
+            in_len -= seg_len;
         }
-
-        i++;
-    }
-
-    for (int j = 0; j < seg_count; j++) {
-        if (j > 0) {
-            smart_str_appendc(&out, '/');
-        }
-        smart_str_appendl(&out, segments[j], seg_lens[j]);
-    }
-
-    if (trailing_slash && seg_count > 0) {
-        smart_str_appendc(&out, '/');
-    }
-
-    if (path_end < len) {
-        smart_str_appendl(&out, s + path_end, len - path_end);
     }
 
     smart_str_0(&out);
-    return smart_str_extract(&out);
+    smart_str final = {0};
+    smart_str_appendl(&final, s, path_start);
+    if (out.s) {
+        smart_str_append(&final, out.s);
+        zend_string_release(out.s);
+    }
+    if (path_end < len) {
+        smart_str_appendl(&final, s + path_end, len - path_end);
+    }
+    smart_str_0(&final);
+    return smart_str_extract(&final);
 }
 
 static zend_string *uri_resolve(zend_string *base_uri, zend_string *ref)
@@ -253,7 +308,7 @@ static zend_string *uri_resolve(zend_string *base_uri, zend_string *ref)
     if (ZSTR_LEN(ref) >= 2 && ZSTR_VAL(ref)[0] == '/' && ZSTR_VAL(ref)[1] == '/') {
         const char *s = ZSTR_VAL(base_doc);
         size_t len = ZSTR_LEN(base_doc);
-        const char *colon = memchr(s, ':', len);
+        const char *colon = uri_has_scheme(s, len) ? memchr(s, ':', len) : NULL;
         smart_str out = {0};
         if (colon) {
             smart_str_appendl(&out, s, (size_t)(colon - s) + 1);
@@ -324,6 +379,17 @@ static void registry_set_schema_base(json_schema_context *ctx, zval *schema, zen
     zend_string_release(key);
 }
 
+static int registry_has_schema_base(json_schema_context *ctx, zval *schema)
+{
+    if (!ctx->schema_base_uris) {
+        return 0;
+    }
+    zend_string *key = json_schema_ptr_key(schema);
+    int exists = zend_hash_exists(ctx->schema_base_uris, key);
+    zend_string_release(key);
+    return exists;
+}
+
 static zend_string *registry_get_schema_base(json_schema_context *ctx, zval *schema)
 {
     if (ctx->schema_base_uris) {
@@ -367,35 +433,6 @@ static zval *registry_get_uri(json_schema_context *ctx, zend_string *uri)
     return (zval *)(uintptr_t)Z_LVAL_P(value);
 }
 
-static void schema_value_to_array(zval *src, zval *dst, int depth)
-{
-    if (depth >= JSON_SCHEMA_MAX_DEPTH) {
-        ZVAL_COPY(dst, src);
-        return;
-    }
-
-    if (Z_TYPE_P(src) == IS_OBJECT || Z_TYPE_P(src) == IS_ARRAY) {
-        HashTable *ht = (Z_TYPE_P(src) == IS_OBJECT) ? Z_OBJPROP_P(src) : Z_ARRVAL_P(src);
-        zend_string *key;
-        zend_ulong idx;
-        zval *value;
-
-        array_init(dst);
-        ZEND_HASH_FOREACH_KEY_VAL(ht, idx, key, value) {
-            zval converted;
-            schema_value_to_array(value, &converted, depth + 1);
-            if (key) {
-                zend_hash_update(Z_ARRVAL_P(dst), key, &converted);
-            } else {
-                zend_hash_index_update(Z_ARRVAL_P(dst), idx, &converted);
-            }
-        } ZEND_HASH_FOREACH_END();
-        return;
-    }
-
-    ZVAL_COPY(dst, src);
-}
-
 /* ============================================================================
  * Context Management
  * ========================================================================== */
@@ -407,7 +444,6 @@ json_schema_context *json_schema_context_create(int check_mode)
     ctx->errors = NULL;
     ctx->errors_tail = NULL;
     ctx->error_count = 0;
-    ctx->definitions = NULL;
     ctx->root_schema = NULL;
 
     /* Recursion depth tracking */
@@ -419,15 +455,11 @@ json_schema_context *json_schema_context_create(int check_mode)
     ctx->path_segments = emalloc(ctx->path_capacity * sizeof(json_schema_path_segment));
     ctx->path_depth = 0;
 
-    /* $ref cycle detection */
-    ctx->ref_stack_capacity = 16;
-    ctx->ref_stack = emalloc(ctx->ref_stack_capacity * sizeof(zend_string *));
-    ctx->ref_stack_depth = 0;
-
     /* External $ref resolution */
     ZVAL_UNDEF(&ctx->ref_resolver);
     ctx->base_uri = NULL;
     ctx->resolved_schemas = NULL;
+    ctx->unresolved_schemas = NULL;
 
     /* Draft and $ref registry */
     ctx->draft = JSON_SCHEMA_DRAFT_AUTO;
@@ -435,6 +467,9 @@ json_schema_context *json_schema_context_create(int check_mode)
     zend_hash_init(ctx->schema_base_uris, 32, NULL, ZVAL_PTR_DTOR, 0);
     ALLOC_HASHTABLE(ctx->schema_uri_map);
     zend_hash_init(ctx->schema_uri_map, 32, NULL, NULL, 0);
+
+    ZVAL_UNDEF(&ctx->schema_copy);
+    ctx->fatal_error = NULL;
 
     return ctx;
 }
@@ -464,12 +499,6 @@ void json_schema_context_free(json_schema_context *ctx)
     }
     efree(ctx->path_segments);
 
-    /* Free ref stack */
-    for (int i = 0; i < ctx->ref_stack_depth; i++) {
-        zend_string_release(ctx->ref_stack[i]);
-    }
-    efree(ctx->ref_stack);
-
     /* Free external ref resolver resources */
     if (Z_TYPE(ctx->ref_resolver) != IS_UNDEF) {
         zval_ptr_dtor(&ctx->ref_resolver);
@@ -481,6 +510,10 @@ void json_schema_context_free(json_schema_context *ctx)
         zend_hash_destroy(ctx->resolved_schemas);
         FREE_HASHTABLE(ctx->resolved_schemas);
     }
+    if (ctx->unresolved_schemas) {
+        zend_hash_destroy(ctx->unresolved_schemas);
+        FREE_HASHTABLE(ctx->unresolved_schemas);
+    }
     if (ctx->schema_base_uris) {
         zend_hash_destroy(ctx->schema_base_uris);
         FREE_HASHTABLE(ctx->schema_base_uris);
@@ -489,6 +522,9 @@ void json_schema_context_free(json_schema_context *ctx)
         zend_hash_destroy(ctx->schema_uri_map);
         FREE_HASHTABLE(ctx->schema_uri_map);
     }
+
+    zval_ptr_dtor(&ctx->schema_copy);
+    json_schema_free_error_chain(ctx->fatal_error);
 
     efree(ctx);
 }
@@ -550,8 +586,23 @@ void json_schema_context_add_error(json_schema_context *ctx, int constraint, con
 {
     json_schema_error *error = emalloc(sizeof(json_schema_error));
     error->message = zend_string_init(message, strlen(message), 0);
-    error->property = property ? zend_string_init(property, strlen(property), 0)
-                               : json_schema_context_build_property(ctx);
+    zend_string *parent_property = json_schema_context_build_property(ctx);
+    if (property && property[0] != '\0') {
+        if (ZSTR_LEN(parent_property) > 0) {
+            smart_str combined = {0};
+            smart_str_append(&combined, parent_property);
+            smart_str_appendc(&combined, '.');
+            smart_str_appends(&combined, property);
+            smart_str_0(&combined);
+            error->property = smart_str_extract(&combined);
+            zend_string_release(parent_property);
+        } else {
+            zend_string_release(parent_property);
+            error->property = zend_string_init(property, strlen(property), 0);
+        }
+    } else {
+        error->property = parent_property;
+    }
     error->pointer = json_schema_context_build_path(ctx);
     error->constraint = constraint;
     error->next = NULL;
@@ -665,64 +716,34 @@ void json_schema_context_set_base_uri(json_schema_context *ctx, zend_string *bas
     }
 }
 
-void json_schema_context_set_draft(json_schema_context *ctx, zend_string *draft)
+int json_schema_context_set_draft(json_schema_context *ctx, zend_string *draft)
 {
     if (!draft) {
         ctx->draft = JSON_SCHEMA_DRAFT_AUTO;
-        return;
+        return 1;
     }
 
     if (zend_string_equals_literal_ci(draft, "draft4") ||
         zend_string_equals_literal_ci(draft, "draft-04") ||
         zend_string_equals_literal_ci(draft, "4")) {
         ctx->draft = JSON_SCHEMA_DRAFT_04;
-    } else if (zend_string_equals_literal_ci(draft, "draft6") ||
-               zend_string_equals_literal_ci(draft, "draft-06") ||
-               zend_string_equals_literal_ci(draft, "6")) {
+        return 1;
+    }
+    if (zend_string_equals_literal_ci(draft, "draft6") ||
+        zend_string_equals_literal_ci(draft, "draft-06") ||
+        zend_string_equals_literal_ci(draft, "6")) {
         ctx->draft = JSON_SCHEMA_DRAFT_06;
-    } else if (zend_string_equals_literal_ci(draft, "draft7") ||
-               zend_string_equals_literal_ci(draft, "draft-07") ||
-               zend_string_equals_literal_ci(draft, "7")) {
+        return 1;
+    }
+    if (zend_string_equals_literal_ci(draft, "draft7") ||
+        zend_string_equals_literal_ci(draft, "draft-07") ||
+        zend_string_equals_literal_ci(draft, "7")) {
         ctx->draft = JSON_SCHEMA_DRAFT_07;
-    } else {
-        ctx->draft = JSON_SCHEMA_DRAFT_AUTO;
-    }
-}
-
-/* $ref cycle detection - internal */
-static int json_schema_context_push_ref(json_schema_context *ctx, zend_string *ref)
-{
-    /* Check for cycles */
-    for (int i = 0; i < ctx->ref_stack_depth; i++) {
-        if (zend_string_equals(ctx->ref_stack[i], ref)) {
-            return 0; /* Cycle detected */
-        }
+        return 1;
     }
 
-    /* Check max depth */
-    if (ctx->ref_stack_depth >= JSON_SCHEMA_MAX_REF_DEPTH) {
-        return 0; /* Too deep */
-    }
-
-    /* Expand capacity if needed */
-    if (ctx->ref_stack_depth >= ctx->ref_stack_capacity) {
-        ctx->ref_stack_capacity *= 2;
-        ctx->ref_stack = erealloc(ctx->ref_stack,
-            ctx->ref_stack_capacity * sizeof(zend_string *));
-    }
-
-    /* Push ref onto stack */
-    ctx->ref_stack[ctx->ref_stack_depth] = zend_string_copy(ref);
-    ctx->ref_stack_depth++;
-    return 1;
-}
-
-static void json_schema_context_pop_ref(json_schema_context *ctx)
-{
-    if (ctx->ref_stack_depth > 0) {
-        ctx->ref_stack_depth--;
-        zend_string_release(ctx->ref_stack[ctx->ref_stack_depth]);
-    }
+    ctx->draft = JSON_SCHEMA_DRAFT_AUTO;
+    return 0;
 }
 
 /* ============================================================================
@@ -731,6 +752,7 @@ static void json_schema_context_pop_ref(json_schema_context *ctx)
 
 zend_string *json_schema_get_type_name(zval *data)
 {
+    ZVAL_DEREF(data);
     switch (Z_TYPE_P(data)) {
         case IS_NULL:
             return zend_string_init("null", 4, 0);
@@ -769,6 +791,7 @@ zend_string *json_schema_get_type_name(zval *data)
 
 int json_schema_is_type(zval *data, const char *type)
 {
+    ZVAL_DEREF(data);
     if (strcmp(type, "null") == 0) {
         return Z_TYPE_P(data) == IS_NULL;
     }
@@ -787,7 +810,10 @@ int json_schema_is_type(zval *data, const char *type)
         return 0;
     }
     if (strcmp(type, "number") == 0) {
-        return Z_TYPE_P(data) == IS_LONG || Z_TYPE_P(data) == IS_DOUBLE;
+        if (Z_TYPE_P(data) == IS_LONG) {
+            return 1;
+        }
+        return Z_TYPE_P(data) == IS_DOUBLE && isfinite(Z_DVAL_P(data));
     }
     if (strcmp(type, "string") == 0) {
         return Z_TYPE_P(data) == IS_STRING;
@@ -840,9 +866,196 @@ int json_schema_is_type(zval *data, const char *type)
     return 0;
 }
 
-/* Compute hash for a JSON value - used for O(n) uniqueItems check */
-static zend_ulong json_schema_value_hash(zval *val)
+static int is_std_object(zval *zv)
 {
+    return Z_TYPE_P(zv) == IS_OBJECT && Z_OBJCE_P(zv) == zend_standard_class_def;
+}
+
+/* Internal marker representing a JSON empty object once converted from stdClass to an array. */
+static const char json_schema_empty_object_key[] = "\0json_schema_empty_object";
+#define JSON_SCHEMA_EMPTY_OBJECT_KEY_LEN (sizeof(json_schema_empty_object_key) - 1)
+
+static int is_schema_object_array(zval *zv)
+{
+    if (Z_TYPE_P(zv) != IS_ARRAY) {
+        return 0;
+    }
+    return zend_hash_str_exists(Z_ARRVAL_P(zv), json_schema_empty_object_key, JSON_SCHEMA_EMPTY_OBJECT_KEY_LEN) != 0;
+}
+
+static int is_schema_marker_key(zend_string *key)
+{
+    return key && ZSTR_LEN(key) == JSON_SCHEMA_EMPTY_OBJECT_KEY_LEN &&
+        memcmp(ZSTR_VAL(key), json_schema_empty_object_key, JSON_SCHEMA_EMPTY_OBJECT_KEY_LEN) == 0;
+}
+
+/*
+ * Copy a schema with references resolved and every stdClass turned into an array,
+ * keyed as json_decode($json, true) would.
+ * Fails on nesting deeper than JSON_SCHEMA_MAX_DEPTH, which includes cyclic object graphs.
+ */
+static zend_result schema_to_array(zval *dst, zval *src, int depth)
+{
+    ZVAL_DEREF(src);
+    if (depth > JSON_SCHEMA_MAX_DEPTH) {
+        return FAILURE;
+    }
+
+    HashTable *ht;
+    if (is_std_object(src)) {
+        ht = Z_OBJPROP_P(src);
+    } else if (Z_TYPE_P(src) == IS_ARRAY) {
+        ht = Z_ARRVAL_P(src);
+    } else {
+        ZVAL_COPY(dst, src);
+        return SUCCESS;
+    }
+
+    array_init_size(dst, zend_hash_num_elements(ht) + (is_std_object(src) ? 1 : 0));
+
+    zend_string *key;
+    zend_ulong idx;
+    zval *val;
+    ZEND_HASH_FOREACH_KEY_VAL_IND(ht, idx, key, val) {
+        zval converted;
+        if (schema_to_array(&converted, val, depth + 1) == FAILURE) {
+            zval_ptr_dtor(dst);
+            ZVAL_UNDEF(dst);
+            return FAILURE;
+        }
+        if (key) {
+            zend_symtable_update(Z_ARRVAL_P(dst), key, &converted);
+        } else {
+            zend_hash_index_update(Z_ARRVAL_P(dst), idx, &converted);
+        }
+    } ZEND_HASH_FOREACH_END();
+
+    if (is_std_object(src)) {
+        /* Mark arrays converted from stdClass as JSON objects, keeping {} distinct from [].
+         * Numeric member names survive as keys, but the marker prevents list/object confusion. */
+        zval marker;
+        ZVAL_TRUE(&marker);
+        zend_hash_str_update(Z_ARRVAL_P(dst), json_schema_empty_object_key, JSON_SCHEMA_EMPTY_OBJECT_KEY_LEN, &marker);
+    }
+
+    return SUCCESS;
+}
+
+/* Keep the error just added so that it fails the validation even if a combinator drops it */
+static int keep_fatal_error(json_schema_context *ctx)
+{
+    if (!ctx->fatal_error) {
+        json_schema_error *added = ctx->errors_tail;
+        json_schema_error *kept = emalloc(sizeof(json_schema_error));
+        kept->message = zend_string_copy(added->message);
+        kept->property = zend_string_copy(added->property);
+        kept->pointer = zend_string_copy(added->pointer);
+        kept->constraint = added->constraint;
+        kept->next = NULL;
+        ctx->fatal_error = kept;
+    }
+    return 0;
+}
+
+static int invalid_schema_error(zval *schema, json_schema_context *ctx)
+{
+    char msg[256];
+    snprintf(msg, sizeof(msg), "Invalid schema: expected object or boolean, got %s",
+        Z_TYPE_P(schema) == IS_OBJECT ? ZSTR_VAL(Z_OBJCE_P(schema)->name) : zend_zval_type_name(schema));
+    json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_TYPE_MISMATCH, msg, NULL);
+    return keep_fatal_error(ctx);
+}
+
+static int report_fatal_error(json_schema_context *ctx, int valid)
+{
+    json_schema_error *kept = ctx->fatal_error;
+    if (!kept) {
+        return valid;
+    }
+    ctx->fatal_error = NULL;
+
+    for (json_schema_error *e = ctx->errors; e; e = e->next) {
+        if (zend_string_equals(e->message, kept->message) && zend_string_equals(e->pointer, kept->pointer)) {
+            json_schema_free_error_chain(kept);
+            return 0;
+        }
+    }
+
+    if (ctx->errors_tail) {
+        ctx->errors_tail->next = kept;
+    } else {
+        ctx->errors = kept;
+    }
+    ctx->errors_tail = kept;
+    ctx->error_count++;
+    return 0;
+}
+
+#define COMPARE_DEPTH_EXCEEDED "Maximum comparison depth exceeded"
+
+/* splitmix64 finalizer */
+static zend_ulong mix_hash(uint64_t x)
+{
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    x ^= x >> 31;
+    return (zend_ulong)x;
+}
+
+static HashTable *get_object_properties_ht(zval *obj)
+{
+    if (!obj || Z_TYPE_P(obj) != IS_OBJECT || Z_OBJ_HT_P(obj)->get_properties == NULL) {
+        return NULL;
+    }
+    return Z_OBJPROP_P(obj);
+}
+
+static int is_mangled_non_public_key(zval *container, zend_string *key)
+{
+    return Z_TYPE_P(container) == IS_OBJECT && key && ZSTR_LEN(key) > 0 && ZSTR_VAL(key)[0] == '\0';
+}
+
+static zval *resolve_member_zval(zval *value)
+{
+    if (!value) {
+        return NULL;
+    }
+    while (Z_TYPE_P(value) == IS_INDIRECT) {
+        value = Z_INDIRECT_P(value);
+        if (!value) {
+            return NULL;
+        }
+    }
+    ZVAL_DEREF(value);
+    if (Z_TYPE_P(value) == IS_UNDEF) {
+        return NULL;
+    }
+    return value;
+}
+
+static zend_ulong count_defined_members(zval *container, HashTable *ht)
+{
+    if (!ht) {
+        return 0;
+    }
+    zend_ulong count = 0;
+    zend_string *key;
+    zval *value;
+    ZEND_HASH_FOREACH_STR_KEY_VAL_IND(ht, key, value) {
+        if (is_schema_marker_key(key) || is_mangled_non_public_key(container, key) || Z_TYPE_P(value) == IS_UNDEF) {
+            continue;
+        }
+        count++;
+    } ZEND_HASH_FOREACH_END();
+    return count;
+}
+
+/* Compute hash for a JSON value - used for O(n) uniqueItems check */
+static zend_ulong json_schema_value_hash(zval *val, int depth, int *too_deep)
+{
+    ZVAL_DEREF(val);
     zend_ulong hash = Z_TYPE_P(val);
 
     switch (Z_TYPE_P(val)) {
@@ -853,50 +1066,46 @@ static zend_ulong json_schema_value_hash(zval *val)
         case IS_FALSE:
             return hash;
         case IS_LONG:
-            return hash ^ (zend_ulong)Z_LVAL_P(val);
         case IS_DOUBLE: {
-            /* Hash the double's bit representation */
-            union { double d; zend_ulong u; } u;
-            u.d = Z_DVAL_P(val);
-            return hash ^ u.u;
+            /* Numbers compare by their double value, so 1, 1.0 and -0.0, 0 must hash alike */
+            union { double d; uint64_t u; } u;
+            u.d = (Z_TYPE_P(val) == IS_LONG) ? (double)Z_LVAL_P(val) : Z_DVAL_P(val);
+            if (u.d == 0) {
+                u.d = 0;
+            }
+            return mix_hash(IS_DOUBLE ^ u.u);
         }
         case IS_STRING:
             return hash ^ ZSTR_HASH(Z_STR_P(val));
         case IS_ARRAY:
         case IS_OBJECT: {
-            HashTable *ht = (Z_TYPE_P(val) == IS_ARRAY) ? Z_ARRVAL_P(val) : Z_OBJPROP_P(val);
-            zend_ulong count = zend_hash_num_elements(ht);
-            hash ^= count << 8;
+            if (*too_deep || depth >= JSON_SCHEMA_MAX_COMPARE_DEPTH) {
+                *too_deep = 1;
+                return hash;
+            }
+            HashTable *ht = (Z_TYPE_P(val) == IS_ARRAY) ? Z_ARRVAL_P(val) : get_object_properties_ht(val);
+            int is_json_array = !is_schema_object_array(val) && json_schema_is_type(val, "array");
+            /* JSON arrays and objects are distinct types; equal values must hash alike. */
+            hash = (is_json_array ? IS_ARRAY : IS_OBJECT) ^ ((zend_ulong)count_defined_members(val, ht) << 8);
+            if (!ht) {
+                return hash;
+            }
 
-            /* Check if this is an associative array (object-like) by looking for string keys */
-            int has_string_key = 0;
             zend_string *key;
             zend_ulong idx;
             zval *elem;
-            ZEND_HASH_FOREACH_KEY(ht, idx, key) {
-                if (key) {
-                    has_string_key = 1;
-                    break;
+            ZEND_HASH_FOREACH_KEY_VAL_IND(ht, idx, key, elem) {
+                if (is_schema_marker_key(key) || is_mangled_non_public_key(val, key) || Z_TYPE_P(elem) == IS_UNDEF) {
+                    continue;
                 }
+                ZVAL_DEREF(elem);
+                zend_ulong key_hash = idx;
+                if (key && !ZEND_HANDLE_NUMERIC_STR(ZSTR_VAL(key), ZSTR_LEN(key), key_hash)) {
+                    key_hash = ZSTR_HASH(key);
+                }
+                /* XOR keeps member order out of the hash; mixing each member stops equal values from cancelling out */
+                hash ^= mix_hash((key_hash * 31) ^ json_schema_value_hash(elem, depth + 1, too_deep));
             } ZEND_HASH_FOREACH_END();
-
-            if (has_string_key) {
-                /* For objects/associative arrays: use XOR for order-independence */
-                ZEND_HASH_FOREACH_KEY_VAL(ht, idx, key, elem) {
-                    zend_ulong elem_hash = 0;
-                    if (key) {
-                        elem_hash = ZSTR_HASH(key);
-                    }
-                    /* Mix key hash with value hash using multiplication to avoid simple XOR cancellation */
-                    elem_hash = (elem_hash * 31) ^ json_schema_value_hash(elem);
-                    hash ^= elem_hash;  /* XOR is commutative - order independent */
-                } ZEND_HASH_FOREACH_END();
-            } else {
-                /* For numeric arrays: order matters, use position-sensitive hashing */
-                ZEND_HASH_FOREACH_KEY_VAL(ht, idx, key, elem) {
-                    hash = (hash * 31) ^ (idx << 4) ^ json_schema_value_hash(elem);
-                } ZEND_HASH_FOREACH_END();
-            }
             return hash;
         }
         default:
@@ -904,8 +1113,35 @@ static zend_ulong json_schema_value_hash(zval *val)
     }
 }
 
-int json_schema_values_equal(zval *a, zval *b)
+/* A numeric member name is an integer key in an array and a string key in an object */
+static zval *find_member(HashTable *ht, zend_string *key, zend_ulong idx)
 {
+    if (!ht) {
+        return NULL;
+    }
+    if (!key) {
+        zval *found = resolve_member_zval(zend_hash_index_find(ht, idx));
+        if (found) {
+            return found;
+        }
+        zend_string *name = zend_long_to_str((zend_long)idx);
+        found = resolve_member_zval(zend_hash_find(ht, name));
+        zend_string_release(name);
+        return found;
+    }
+
+    zval *found = resolve_member_zval(zend_hash_find(ht, key));
+    if (!found && ZEND_HANDLE_NUMERIC_STR(ZSTR_VAL(key), ZSTR_LEN(key), idx)) {
+        found = resolve_member_zval(zend_hash_index_find(ht, idx));
+    }
+    return found;
+}
+
+int json_schema_values_equal(zval *a, zval *b, int depth)
+{
+    ZVAL_DEREF(a);
+    ZVAL_DEREF(b);
+
     /* Fast path: identity check */
     if (a == b) {
         return 1;
@@ -916,26 +1152,41 @@ int json_schema_values_equal(zval *a, zval *b)
     int b_is_container = (Z_TYPE_P(b) == IS_ARRAY || Z_TYPE_P(b) == IS_OBJECT);
 
     if (a_is_container && b_is_container) {
-        HashTable *ht_a = (Z_TYPE_P(a) == IS_ARRAY) ? Z_ARRVAL_P(a) : Z_OBJPROP_P(a);
-        HashTable *ht_b = (Z_TYPE_P(b) == IS_ARRAY) ? Z_ARRVAL_P(b) : Z_OBJPROP_P(b);
-
-        if (zend_hash_num_elements(ht_a) != zend_hash_num_elements(ht_b)) {
+        int a_is_json_array = !is_schema_object_array(a) && json_schema_is_type(a, "array");
+        int b_is_json_array = !is_schema_object_array(b) && json_schema_is_type(b, "array");
+        if (a_is_json_array != b_is_json_array) {
             return 0;
+        }
+        if (depth >= JSON_SCHEMA_MAX_COMPARE_DEPTH) {
+            return -1;
+        }
+        HashTable *ht_a = (Z_TYPE_P(a) == IS_ARRAY) ? Z_ARRVAL_P(a) : get_object_properties_ht(a);
+        HashTable *ht_b = (Z_TYPE_P(b) == IS_ARRAY) ? Z_ARRVAL_P(b) : get_object_properties_ht(b);
+
+        zend_ulong count_a = count_defined_members(a, ht_a);
+        zend_ulong count_b = count_defined_members(b, ht_b);
+        if (count_a != count_b) {
+            return 0;
+        }
+        if (count_a == 0) {
+            return 1;
         }
 
         zend_string *key;
         zend_ulong idx;
         zval *val_a;
 
-        ZEND_HASH_FOREACH_KEY_VAL(ht_a, idx, key, val_a) {
-            zval *val_b;
-            if (key) {
-                val_b = zend_hash_find(ht_b, key);
-            } else {
-                val_b = zend_hash_index_find(ht_b, idx);
+        ZEND_HASH_FOREACH_KEY_VAL_IND(ht_a, idx, key, val_a) {
+            if (is_schema_marker_key(key) || is_mangled_non_public_key(a, key) || Z_TYPE_P(val_a) == IS_UNDEF) {
+                continue;
             }
-            if (!val_b || !json_schema_values_equal(val_a, val_b)) {
+            zval *val_b = find_member(ht_b, key, idx);
+            if (!val_b) {
                 return 0;
+            }
+            int equal = json_schema_values_equal(val_a, val_b, depth + 1);
+            if (equal != 1) {
+                return equal;
             }
         } ZEND_HASH_FOREACH_END();
 
@@ -946,9 +1197,15 @@ int json_schema_values_equal(zval *a, zval *b)
         /* Special case: integer and double can be equal */
         if ((Z_TYPE_P(a) == IS_LONG && Z_TYPE_P(b) == IS_DOUBLE) ||
             (Z_TYPE_P(a) == IS_DOUBLE && Z_TYPE_P(b) == IS_LONG)) {
-            double da = (Z_TYPE_P(a) == IS_LONG) ? (double)Z_LVAL_P(a) : Z_DVAL_P(a);
-            double db = (Z_TYPE_P(b) == IS_LONG) ? (double)Z_LVAL_P(b) : Z_DVAL_P(b);
-            return da == db;
+            zend_long la = (Z_TYPE_P(a) == IS_LONG) ? Z_LVAL_P(a) : Z_LVAL_P(b);
+            double db = (Z_TYPE_P(a) == IS_LONG) ? Z_DVAL_P(b) : Z_DVAL_P(a);
+            if (!isfinite(db) || floor(db) != db) {
+                return 0;
+            }
+            if (db < (double)ZEND_LONG_MIN || db >= 9223372036854775808.0) {
+                return 0;
+            }
+            return la == (zend_long)db;
         }
         return 0;
     }
@@ -974,7 +1231,102 @@ int json_schema_values_equal(zval *a, zval *b)
  * Type Coercion
  * ========================================================================== */
 
-int json_schema_coerce_type(zval *data, const char *target_type)
+static int parse_integer_string(zend_string *str, zend_long *out)
+{
+    const char *s = ZSTR_VAL(str);
+    size_t len = ZSTR_LEN(str);
+    if (len == 0) {
+        return 0;
+    }
+
+    size_t i = 0;
+    if (s[0] == '-' || s[0] == '+') {
+        i = 1;
+    }
+    if (i >= len) {
+        return 0;
+    }
+    for (size_t j = i; j < len; j++) {
+        if (s[j] < '0' || s[j] > '9') {
+            return 0;
+        }
+    }
+
+    errno = 0;
+    char *end = NULL;
+    zend_long val = ZEND_STRTOL(s, &end, 10);
+    if (errno == ERANGE || end != s + len) {
+        return 0;
+    }
+    *out = val;
+    return 1;
+}
+
+static int parse_number_string(zend_string *str, double *out)
+{
+    const char *s = ZSTR_VAL(str);
+    size_t len = ZSTR_LEN(str);
+    if (len == 0) {
+        return 0;
+    }
+
+    size_t i = 0;
+    if (s[i] == '-') {
+        i++;
+    }
+    if (i >= len) {
+        return 0;
+    }
+
+    size_t digits = 0;
+    while (i < len && s[i] >= '0' && s[i] <= '9') {
+        i++;
+        digits++;
+    }
+    if (digits == 0) {
+        return 0;
+    }
+    if (i < len && s[i] == '.') {
+        i++;
+        size_t frac = 0;
+        while (i < len && s[i] >= '0' && s[i] <= '9') {
+            i++;
+            frac++;
+        }
+        if (frac == 0) {
+            return 0;
+        }
+    }
+    if (i < len && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        if (i < len && (s[i] == '+' || s[i] == '-')) {
+            i++;
+        }
+        size_t exp = 0;
+        while (i < len && s[i] >= '0' && s[i] <= '9') {
+            i++;
+            exp++;
+        }
+        if (exp == 0) {
+            return 0;
+        }
+    }
+    if (i != len) {
+        return 0;
+    }
+
+    errno = 0;
+    char *end = NULL;
+    double val = strtod(s, &end);
+    if (errno == ERANGE || end != s + len || !isfinite(val)) {
+        return 0;
+    }
+    *out = val;
+    return 1;
+}
+
+/* Convert a string to the requested primitive type without modifying the caller's data. */
+int json_schema_coerce_type(zval *data, const char *target_type, zval *out)
 {
     if (Z_TYPE_P(data) != IS_STRING) {
         return 0;
@@ -983,22 +1335,18 @@ int json_schema_coerce_type(zval *data, const char *target_type)
     zend_string *str = Z_STR_P(data);
 
     if (strcmp(target_type, "integer") == 0) {
-        char *end;
-        zend_long val = ZEND_STRTOL(ZSTR_VAL(str), &end, 10);
-        if (end == ZSTR_VAL(str) + ZSTR_LEN(str)) {
-            zval_ptr_dtor(data);
-            ZVAL_LONG(data, val);
+        zend_long val;
+        if (parse_integer_string(str, &val)) {
+            ZVAL_LONG(out, val);
             return 1;
         }
         return 0;
     }
 
     if (strcmp(target_type, "number") == 0) {
-        char *end;
-        double val = strtod(ZSTR_VAL(str), &end);
-        if (end == ZSTR_VAL(str) + ZSTR_LEN(str)) {
-            zval_ptr_dtor(data);
-            ZVAL_DOUBLE(data, val);
+        double val;
+        if (parse_number_string(str, &val)) {
+            ZVAL_DOUBLE(out, val);
             return 1;
         }
         return 0;
@@ -1007,23 +1355,20 @@ int json_schema_coerce_type(zval *data, const char *target_type)
     if (strcmp(target_type, "boolean") == 0) {
         if (zend_string_equals_literal_ci(str, "true") ||
             zend_string_equals_literal(str, "1")) {
-            zval_ptr_dtor(data);
-            ZVAL_TRUE(data);
+            ZVAL_TRUE(out);
             return 1;
         }
         if (zend_string_equals_literal_ci(str, "false") ||
             zend_string_equals_literal(str, "0")) {
-            zval_ptr_dtor(data);
-            ZVAL_FALSE(data);
+            ZVAL_FALSE(out);
             return 1;
         }
         return 0;
     }
 
     if (strcmp(target_type, "null") == 0) {
-        if (ZSTR_LEN(str) == 0 || zend_string_equals_literal_ci(str, "null")) {
-            zval_ptr_dtor(data);
-            ZVAL_NULL(data);
+        if (zend_string_equals_literal_ci(str, "null")) {
+            ZVAL_NULL(out);
             return 1;
         }
         return 0;
@@ -1044,22 +1389,28 @@ static size_t utf8_strlen(const char *str, size_t byte_len)
     const unsigned char *end = s + byte_len;
 
     while (s < end) {
+        size_t seq_len;
         if ((*s & 0x80) == 0) {
             /* ASCII: 0xxxxxxx */
-            s++;
+            seq_len = 1;
         } else if ((*s & 0xE0) == 0xC0) {
             /* 2-byte: 110xxxxx */
-            s += 2;
+            seq_len = 2;
         } else if ((*s & 0xF0) == 0xE0) {
             /* 3-byte: 1110xxxx */
-            s += 3;
+            seq_len = 3;
         } else if ((*s & 0xF8) == 0xF0) {
             /* 4-byte: 11110xxx */
-            s += 4;
+            seq_len = 4;
         } else {
             /* Invalid UTF-8, count as single byte */
-            s++;
+            seq_len = 1;
         }
+        /* A sequence truncated at the end counts as one character */
+        if (seq_len > (size_t)(end - s)) {
+            seq_len = end - s;
+        }
+        s += seq_len;
         char_count++;
     }
     return char_count;
@@ -1099,23 +1450,59 @@ int json_schema_validate_max_length(zval *data, zend_long max_length, json_schem
     return 1;
 }
 
+static pcre_cache_entry *json_schema_compile_pattern(zend_string *regex_str)
+{
+    return pcre_get_compiled_regex_cache(regex_str);
+}
+
+static zend_string *json_schema_build_pcre_pattern(zend_string *pattern)
+{
+    const char *s = ZSTR_VAL(pattern);
+    size_t len = ZSTR_LEN(pattern);
+
+    if (memchr(s, '\0', len) != NULL) {
+        return NULL;
+    }
+
+    smart_str regex = {0};
+    smart_str_appendc(&regex, '/');
+
+    size_t backslashes = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (c == '/' && (backslashes % 2) == 0) {
+            smart_str_appendc(&regex, '\\');
+        }
+        smart_str_appendc(&regex, c);
+        if (c == '\\') {
+            backslashes++;
+        } else {
+            backslashes = 0;
+        }
+    }
+
+    if ((backslashes % 2) != 0) {
+        smart_str_free(&regex);
+        return NULL;
+    }
+
+    smart_str_appendc(&regex, '/');
+    smart_str_appendl(&regex, "uD", 2); /* UTF-8 and $ only matches end of subject */
+    smart_str_0(&regex);
+    return smart_str_extract(&regex);
+}
+
 int json_schema_validate_pattern(zval *data, zend_string *pattern, json_schema_context *ctx)
 {
     if (Z_TYPE_P(data) != IS_STRING) {
         return 1;
     }
 
-    /* Convert pattern to PCRE format */
-    smart_str regex = {0};
-    smart_str_appendc(&regex, '/');
-    smart_str_append(&regex, pattern);
-    smart_str_appendc(&regex, '/');
-    smart_str_appendc(&regex, 'u'); /* UTF-8 support */
-    smart_str_0(&regex);
-
-    zend_string *regex_str = smart_str_extract(&regex);
-    pcre_cache_entry *pce = pcre_get_compiled_regex_cache(regex_str);
-    zend_string_release(regex_str);
+    zend_string *regex_str = json_schema_build_pcre_pattern(pattern);
+    pcre_cache_entry *pce = regex_str ? json_schema_compile_pattern(regex_str) : NULL;
+    if (regex_str) {
+        zend_string_release(regex_str);
+    }
 
     if (!pce) {
         json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_PATTERN_MISMATCH,
@@ -1127,14 +1514,18 @@ int json_schema_validate_pattern(zval *data, zend_string *pattern, json_schema_c
     ZVAL_UNDEF(&matches);
 
     zval retval;
+    ZVAL_UNDEF(&retval);
 #if PHP_VERSION_ID >= 80400
     php_pcre_match_impl(pce, Z_STR_P(data), &retval, &matches, 0, 0, 0);
 #else
     php_pcre_match_impl(pce, Z_STR_P(data), &retval, &matches, 0, 0, 0, 0);
 #endif
 
-    int result = Z_LVAL(retval) > 0;
+    int result = Z_TYPE(retval) == IS_LONG && Z_LVAL(retval) > 0;
     zval_ptr_dtor(&matches);
+    if (!Z_ISUNDEF(retval)) {
+        zval_ptr_dtor(&retval);
+    }
 
     if (!result) {
         char msg[512];
@@ -1158,19 +1549,66 @@ static double get_number_value(zval *data)
     return Z_DVAL_P(data);
 }
 
+/* Exact comparison between a 64-bit zend_long and a finite double without >2^53 precision loss */
+static int compare_long_double(zend_long l, double d)
+{
+    if (d < (double)ZEND_LONG_MIN) {
+        return 1;
+    }
+    if (d >= 9223372036854775808.0) {
+        return -1;
+    }
+    double f = floor(d);
+    zend_long lf = (zend_long)f;
+    if (l < lf) {
+        return -1;
+    }
+    if (l > lf) {
+        return 1;
+    }
+    return (d > f) ? -1 : 0;
+}
+
+static int compare_numbers(zval *a, zval *b)
+{
+    if (Z_TYPE_P(a) == IS_LONG && Z_TYPE_P(b) == IS_LONG) {
+        return (Z_LVAL_P(a) > Z_LVAL_P(b)) - (Z_LVAL_P(a) < Z_LVAL_P(b));
+    }
+    if (Z_TYPE_P(a) == IS_LONG && Z_TYPE_P(b) == IS_DOUBLE) {
+        return compare_long_double(Z_LVAL_P(a), Z_DVAL_P(b));
+    }
+    if (Z_TYPE_P(a) == IS_DOUBLE && Z_TYPE_P(b) == IS_LONG) {
+        return -compare_long_double(Z_LVAL_P(b), Z_DVAL_P(a));
+    }
+    double da = Z_DVAL_P(a);
+    double db = Z_DVAL_P(b);
+    return (da > db) - (da < db);
+}
+
 int json_schema_validate_minimum(zval *data, zval *minimum, zend_bool exclusive, json_schema_context *ctx)
 {
     if (Z_TYPE_P(data) != IS_LONG && Z_TYPE_P(data) != IS_DOUBLE) {
         return 1;
     }
+    if (Z_TYPE_P(data) == IS_DOUBLE && !isfinite(Z_DVAL_P(data))) {
+        json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_MINIMUM,
+            "Value is not a finite number", NULL);
+        return 0;
+    }
+    if (Z_TYPE_P(minimum) == IS_DOUBLE && !isfinite(Z_DVAL_P(minimum))) {
+        return 1;
+    }
 
-    double value = get_number_value(data);
-    double min_val = get_number_value(minimum);
-
-    if (exclusive ? (value <= min_val) : (value < min_val)) {
+    int cmp = compare_numbers(data, minimum);
+    if (exclusive ? (cmp <= 0) : (cmp < 0)) {
         char msg[256];
-        snprintf(msg, sizeof(msg), "Value %g is %s minimum %g",
-            value, exclusive ? "not greater than" : "less than", min_val);
+        if (Z_TYPE_P(data) == IS_LONG && Z_TYPE_P(minimum) == IS_LONG) {
+            snprintf(msg, sizeof(msg), "Value %lld is %s minimum %lld",
+                (long long)Z_LVAL_P(data), exclusive ? "not greater than" : "less than", (long long)Z_LVAL_P(minimum));
+        } else {
+            snprintf(msg, sizeof(msg), "Value %g is %s minimum %g",
+                get_number_value(data), exclusive ? "not greater than" : "less than", get_number_value(minimum));
+        }
         json_schema_context_add_error(ctx,
             exclusive ? JSON_SCHEMA_ERROR_EXCLUSIVE_MINIMUM : JSON_SCHEMA_ERROR_MINIMUM,
             msg, NULL);
@@ -1184,14 +1622,25 @@ int json_schema_validate_maximum(zval *data, zval *maximum, zend_bool exclusive,
     if (Z_TYPE_P(data) != IS_LONG && Z_TYPE_P(data) != IS_DOUBLE) {
         return 1;
     }
+    if (Z_TYPE_P(data) == IS_DOUBLE && !isfinite(Z_DVAL_P(data))) {
+        json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_MAXIMUM,
+            "Value is not a finite number", NULL);
+        return 0;
+    }
+    if (Z_TYPE_P(maximum) == IS_DOUBLE && !isfinite(Z_DVAL_P(maximum))) {
+        return 1;
+    }
 
-    double value = get_number_value(data);
-    double max_val = get_number_value(maximum);
-
-    if (exclusive ? (value >= max_val) : (value > max_val)) {
+    int cmp = compare_numbers(data, maximum);
+    if (exclusive ? (cmp >= 0) : (cmp > 0)) {
         char msg[256];
-        snprintf(msg, sizeof(msg), "Value %g is %s maximum %g",
-            value, exclusive ? "not less than" : "greater than", max_val);
+        if (Z_TYPE_P(data) == IS_LONG && Z_TYPE_P(maximum) == IS_LONG) {
+            snprintf(msg, sizeof(msg), "Value %lld is %s maximum %lld",
+                (long long)Z_LVAL_P(data), exclusive ? "not less than" : "greater than", (long long)Z_LVAL_P(maximum));
+        } else {
+            snprintf(msg, sizeof(msg), "Value %g is %s maximum %g",
+                get_number_value(data), exclusive ? "not less than" : "greater than", get_number_value(maximum));
+        }
         json_schema_context_add_error(ctx,
             exclusive ? JSON_SCHEMA_ERROR_EXCLUSIVE_MAXIMUM : JSON_SCHEMA_ERROR_MAXIMUM,
             msg, NULL);
@@ -1203,6 +1652,25 @@ int json_schema_validate_maximum(zval *data, zval *maximum, zend_bool exclusive,
 int json_schema_validate_multiple_of(zval *data, zval *multiple_of, json_schema_context *ctx)
 {
     if (Z_TYPE_P(data) != IS_LONG && Z_TYPE_P(data) != IS_DOUBLE) {
+        return 1;
+    }
+    if (Z_TYPE_P(data) == IS_DOUBLE && !isfinite(Z_DVAL_P(data))) {
+        json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_MULTIPLE_OF,
+            "Value is not a finite number", NULL);
+        return 0;
+    }
+    if (Z_TYPE_P(data) == IS_LONG && Z_TYPE_P(multiple_of) == IS_LONG) {
+        zend_long iv = Z_LVAL_P(data), im = Z_LVAL_P(multiple_of);
+        if (im == 0 || im == 1 || im == -1) {
+            return 1;
+        }
+        if (iv % im != 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Value %lld is not a multiple of %lld",
+                (long long)iv, (long long)im);
+            json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_MULTIPLE_OF, msg, NULL);
+            return 0;
+        }
         return 1;
     }
 
@@ -1289,7 +1757,13 @@ int json_schema_validate_unique_items(zval *data, json_schema_context *ctx)
     int result = 1;
 
     ZEND_HASH_FOREACH_VAL(arr, item) {
-        zend_ulong h = json_schema_value_hash(item);
+        int too_deep = 0;
+        zend_ulong h = json_schema_value_hash(item, 0, &too_deep);
+        if (too_deep) {
+            json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_UNIQUE_ITEMS, COMPARE_DEPTH_EXCEEDED, NULL);
+            result = keep_fatal_error(ctx);
+            goto done;
+        }
         hashes[idx] = h;
         items[idx] = item;
 
@@ -1297,7 +1771,16 @@ int json_schema_validate_unique_items(zval *data, json_schema_context *ctx)
         if (existing_idx_zv) {
             /* Scan previous items with the same hash */
             for (zend_ulong j = 0; j < idx; j++) {
-                if (hashes[j] == h && json_schema_values_equal(items[j], item)) {
+                if (hashes[j] != h) {
+                    continue;
+                }
+                int equal = json_schema_values_equal(items[j], item, 0);
+                if (equal == -1) {
+                    json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_UNIQUE_ITEMS, COMPARE_DEPTH_EXCEEDED, NULL);
+                    result = keep_fatal_error(ctx);
+                    goto done;
+                }
+                if (equal) {
                     char msg[256];
                     snprintf(msg, sizeof(msg), "Array contains duplicate items at indices %llu and %llu",
                              (unsigned long long)j, (unsigned long long)idx);
@@ -1355,6 +1838,7 @@ int json_schema_validate_contains(zval *data, zval *contains_schema, json_schema
 
 int json_schema_validate_min_properties(zval *data, zend_long min_props, json_schema_context *ctx)
 {
+    ZVAL_DEREF(data);
     if (Z_TYPE_P(data) != IS_ARRAY && Z_TYPE_P(data) != IS_OBJECT) {
         return 1;
     }
@@ -1363,7 +1847,8 @@ int json_schema_validate_min_properties(zval *data, zend_long min_props, json_sc
     if (Z_TYPE_P(data) == IS_ARRAY) {
         count = zend_hash_num_elements(Z_ARRVAL_P(data));
     } else {
-        count = zend_hash_num_elements(Z_OBJPROP_P(data));
+        HashTable *ht = get_object_properties_ht(data);
+        count = (zend_long)count_defined_members(data, ht);
     }
 
     if (count < min_props) {
@@ -1378,6 +1863,7 @@ int json_schema_validate_min_properties(zval *data, zend_long min_props, json_sc
 
 int json_schema_validate_max_properties(zval *data, zend_long max_props, json_schema_context *ctx)
 {
+    ZVAL_DEREF(data);
     if (Z_TYPE_P(data) != IS_ARRAY && Z_TYPE_P(data) != IS_OBJECT) {
         return 1;
     }
@@ -1386,7 +1872,8 @@ int json_schema_validate_max_properties(zval *data, zend_long max_props, json_sc
     if (Z_TYPE_P(data) == IS_ARRAY) {
         count = zend_hash_num_elements(Z_ARRVAL_P(data));
     } else {
-        count = zend_hash_num_elements(Z_OBJPROP_P(data));
+        HashTable *ht = get_object_properties_ht(data);
+        count = (zend_long)count_defined_members(data, ht);
     }
 
     if (count > max_props) {
@@ -1399,6 +1886,31 @@ int json_schema_validate_max_properties(zval *data, zend_long max_props, json_sc
     return 1;
 }
 
+/* PHP arrays store numeric-string keys such as "0" as integers; object property tables keep them as strings */
+static int has_property(zval *data, zend_string *name)
+{
+    ZVAL_DEREF(data);
+    if (Z_TYPE_P(data) == IS_ARRAY) {
+        return zend_symtable_exists(Z_ARRVAL_P(data), name);
+    }
+    if (Z_TYPE_P(data) == IS_OBJECT) {
+        if (ZSTR_LEN(name) > 0 && ZSTR_VAL(name)[0] == '\0') {
+            return 0;
+        }
+        HashTable *ht = get_object_properties_ht(data);
+        if (!ht) {
+            return 0;
+        }
+        return resolve_member_zval(zend_hash_find(ht, name)) != NULL;
+    }
+    return 0;
+}
+
+static zend_string *property_name(zend_string *key, zend_ulong idx)
+{
+    return key ? zend_string_copy(key) : zend_long_to_str((zend_long)idx);
+}
+
 int json_schema_validate_required(zval *data, zval *required, json_schema_context *ctx)
 {
     if (Z_TYPE_P(data) != IS_ARRAY && Z_TYPE_P(data) != IS_OBJECT) {
@@ -1408,7 +1920,6 @@ int json_schema_validate_required(zval *data, zval *required, json_schema_contex
         return 1;
     }
 
-    HashTable *obj = (Z_TYPE_P(data) == IS_ARRAY) ? Z_ARRVAL_P(data) : Z_OBJPROP_P(data);
     zval *prop_name;
     int valid = 1;
 
@@ -1417,7 +1928,7 @@ int json_schema_validate_required(zval *data, zval *required, json_schema_contex
             continue;
         }
 
-        if (!zend_hash_exists(obj, Z_STR_P(prop_name))) {
+        if (!has_property(data, Z_STR_P(prop_name))) {
             char msg[256];
             snprintf(msg, sizeof(msg), "Required property '%s' is missing", Z_STRVAL_P(prop_name));
             json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_REQUIRED_PROPERTY, msg, Z_STRVAL_P(prop_name));
@@ -1434,14 +1945,23 @@ int json_schema_validate_property_names(zval *data, zval *property_names_schema,
         return 1;
     }
 
-    HashTable *obj = (Z_TYPE_P(data) == IS_ARRAY) ? Z_ARRVAL_P(data) : Z_OBJPROP_P(data);
-    zend_string *key;
+    ZVAL_DEREF(data);
+    HashTable *obj = (Z_TYPE_P(data) == IS_ARRAY) ? Z_ARRVAL_P(data) : get_object_properties_ht(data);
+    if (!obj) {
+        return 1;
+    }
+    zend_string *raw_key;
+    zend_ulong idx;
+    zval *prop_value;
     int valid = 1;
 
-    ZEND_HASH_FOREACH_STR_KEY(obj, key) {
-        if (!key) continue;
-
+    ZEND_HASH_FOREACH_KEY_VAL_IND(obj, idx, raw_key, prop_value) {
+        if (Z_TYPE_P(prop_value) == IS_UNDEF || is_mangled_non_public_key(data, raw_key)) {
+            continue;
+        }
+        zend_string *key = property_name(raw_key, idx);
         zval key_val;
+        /* Type coercion may replace key_val, so the message keeps its own reference */
         ZVAL_STR_COPY(&key_val, key);
 
         int errors_before = ctx->error_count;
@@ -1455,6 +1975,7 @@ int json_schema_validate_property_names(zval *data, zval *property_names_schema,
         }
 
         zval_ptr_dtor(&key_val);
+        zend_string_release(key);
     } ZEND_HASH_FOREACH_END();
 
     return valid;
@@ -1462,6 +1983,53 @@ int json_schema_validate_property_names(zval *data, zval *property_names_schema,
 
 /* Forward declaration */
 static int validate_against_schema(zval *data, zval *schema, json_schema_context *ctx);
+
+static int validate_dependency(zval *data, zend_string *dep_key, zval *dep_value, json_schema_context *ctx)
+{
+    if (!has_property(data, dep_key)) {
+        return 1;
+    }
+
+    if (Z_TYPE_P(dep_value) == IS_TRUE) {
+        return 1;
+    }
+    if (Z_TYPE_P(dep_value) == IS_FALSE) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Dependency failed: '%s' has false schema",
+            ZSTR_VAL(dep_key));
+        json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_REQUIRED_PROPERTY, msg, NULL);
+        return 0;
+    }
+    if (Z_TYPE_P(dep_value) != IS_ARRAY) {
+        return invalid_schema_error(dep_value, ctx);
+    }
+
+    /* Dependency can be an array of required properties or a schema */
+    if (is_schema_object_array(dep_value) || !zend_array_is_list(Z_ARRVAL_P(dep_value))) {
+        return validate_against_schema(data, dep_value, ctx);
+    }
+    zval *first = zend_hash_index_find(Z_ARRVAL_P(dep_value), 0);
+    if (!first || Z_TYPE_P(first) != IS_STRING) {
+        return validate_against_schema(data, dep_value, ctx);
+    }
+
+    int valid = 1;
+    zval *required_prop;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(dep_value), required_prop) {
+        if (Z_TYPE_P(required_prop) != IS_STRING) continue;
+
+        if (!has_property(data, Z_STR_P(required_prop))) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Dependency failed: '%s' requires '%s'",
+                ZSTR_VAL(dep_key), Z_STRVAL_P(required_prop));
+            json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_REQUIRED_PROPERTY, msg,
+                Z_STRVAL_P(required_prop));
+            valid = 0;
+        }
+    } ZEND_HASH_FOREACH_END();
+
+    return valid;
+}
 
 /* Dependencies validation */
 int json_schema_validate_dependencies(zval *data, zval *dependencies, json_schema_context *ctx)
@@ -1473,61 +2041,20 @@ int json_schema_validate_dependencies(zval *data, zval *dependencies, json_schem
         return 1;
     }
 
-    HashTable *data_ht = (Z_TYPE_P(data) == IS_ARRAY) ? Z_ARRVAL_P(data) : Z_OBJPROP_P(data);
-    zend_string *dep_key;
+    zend_string *raw_key;
+    zend_ulong idx;
     zval *dep_value;
     int valid = 1;
 
-    ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(dependencies), dep_key, dep_value) {
-        if (!dep_key) continue;
-
-        /* Check if the property exists in data */
-        if (!zend_hash_exists(data_ht, dep_key)) {
-            continue; /* Property not present, dependency doesn't apply */
-        }
-
-        /* Handle boolean schemas */
-        if (Z_TYPE_P(dep_value) == IS_TRUE) {
-            /* true schema always passes */
+    ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(dependencies), idx, raw_key, dep_value) {
+        if (is_schema_marker_key(raw_key)) {
             continue;
         }
-        if (Z_TYPE_P(dep_value) == IS_FALSE) {
-            /* false schema always fails */
-            char msg[256];
-            snprintf(msg, sizeof(msg), "Dependency failed: '%s' has false schema",
-                ZSTR_VAL(dep_key));
-            json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_REQUIRED_PROPERTY, msg, NULL);
+        zend_string *dep_key = property_name(raw_key, idx);
+        if (!validate_dependency(data, dep_key, dep_value, ctx)) {
             valid = 0;
-            continue;
         }
-
-        /* Dependency can be an array of required properties or a schema */
-        if (Z_TYPE_P(dep_value) == IS_ARRAY) {
-            /* Check if it's an array of strings (property dependencies) or a schema */
-            zval *first = zend_hash_index_find(Z_ARRVAL_P(dep_value), 0);
-
-            if (first && Z_TYPE_P(first) == IS_STRING) {
-                /* Array of required property names */
-                zval *required_prop;
-                ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(dep_value), required_prop) {
-                    if (Z_TYPE_P(required_prop) != IS_STRING) continue;
-
-                    if (!zend_hash_exists(data_ht, Z_STR_P(required_prop))) {
-                        char msg[256];
-                        snprintf(msg, sizeof(msg), "Dependency failed: '%s' requires '%s'",
-                            ZSTR_VAL(dep_key), Z_STRVAL_P(required_prop));
-                        json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_REQUIRED_PROPERTY, msg,
-                            Z_STRVAL_P(required_prop));
-                        valid = 0;
-                    }
-                } ZEND_HASH_FOREACH_END();
-            } else {
-                /* Schema dependency */
-                if (!validate_against_schema(data, dep_value, ctx)) {
-                    valid = 0;
-                }
-            }
-        }
+        zend_string_release(dep_key);
     } ZEND_HASH_FOREACH_END();
 
     return valid;
@@ -1545,8 +2072,14 @@ int json_schema_validate_enum(zval *data, zval *enum_values, json_schema_context
 
     zval *enum_val;
     ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(enum_values), enum_val) {
-        if (json_schema_values_equal(data, enum_val)) {
+        int equal = json_schema_values_equal(data, enum_val, 0);
+        if (equal == 1) {
             return 1;
+        }
+        if (equal == -1) {
+            json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_ENUM_MISMATCH,
+                COMPARE_DEPTH_EXCEEDED, NULL);
+            return keep_fatal_error(ctx);
         }
     } ZEND_HASH_FOREACH_END();
 
@@ -1557,7 +2090,13 @@ int json_schema_validate_enum(zval *data, zval *enum_values, json_schema_context
 
 int json_schema_validate_const(zval *data, zval *const_value, json_schema_context *ctx)
 {
-    if (!json_schema_values_equal(data, const_value)) {
+    int equal = json_schema_values_equal(data, const_value, 0);
+    if (equal == -1) {
+        json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_CONST_MISMATCH,
+            COMPARE_DEPTH_EXCEEDED, NULL);
+        return keep_fatal_error(ctx);
+    }
+    if (equal != 1) {
         json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_CONST_MISMATCH,
             "Value does not match const", NULL);
         return 0;
@@ -1569,15 +2108,247 @@ int json_schema_validate_const(zval *data, zval *const_value, json_schema_contex
  * Format Validation (Draft-04, Draft-06, Draft-07)
  * ========================================================================== */
 
+static int str_has_nul(const char *str, size_t len)
+{
+    return memchr(str, '\0', len) != NULL;
+}
+
+static int validate_format_ipv4(const char *str, size_t len);
+static int validate_format_ipv6(const char *str, size_t len);
+
+static int is_digit_range(const char *s, size_t start, size_t count)
+{
+    for (size_t i = start; i < start + count; i++) {
+        if (s[i] < '0' || s[i] > '9') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int parse_uint_range(const char *s, size_t start, size_t count, int min, int max, int *out)
+{
+    if (!is_digit_range(s, start, count)) {
+        return 0;
+    }
+    int value = 0;
+    for (size_t i = start; i < start + count; i++) {
+        value = value * 10 + (s[i] - '0');
+    }
+    if (value < min || value > max) {
+        return 0;
+    }
+    *out = value;
+    return 1;
+}
+
+static int validate_hostname_label(const char *label, size_t label_len)
+{
+    if (label_len == 0 || label_len > 63 || label[0] == '-' || label[label_len - 1] == '-') {
+        return 0;
+    }
+    for (size_t i = 0; i < label_len; i++) {
+        unsigned char c = (unsigned char)label[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-')) {
+            return 0;
+        }
+    }
+    if (label_len >= 4 && label[2] == '-' && label[3] == '-') {
+        /* RFC 5891 §4.2.3.1: "--" in positions 3-4 is reserved for ACE ("xn--") labels */
+        int is_xn = (label[0] == 'x' || label[0] == 'X') && (label[1] == 'n' || label[1] == 'N');
+        if (!is_xn || label_len == 4) {
+            return 0;
+        }
+        const char *last_dash = NULL;
+        for (size_t i = 4; i < label_len; i++) {
+            if (label[i] == '-') {
+                last_dash = label + i;
+            }
+        }
+        if (last_dash) {
+            size_t basic_len = (size_t)(last_dash - (label + 4));
+            if (basic_len >= 4 && label[6] == '-' && label[7] == '-') {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int validate_hostname_len(const char *str, size_t len)
+{
+    if (len == 0 || len > 253) {
+        return 0;
+    }
+    if (str[0] == '.' || str[len - 1] == '.') {
+        return 0;
+    }
+    size_t start = 0;
+    for (size_t i = 0; i <= len; i++) {
+        if (i == len || str[i] == '.') {
+            if (!validate_hostname_label(str + start, i - start)) {
+                return 0;
+            }
+            start = i + 1;
+        }
+    }
+    return 1;
+}
+
 static int validate_format_email(const char *str, size_t len)
 {
-    /* Simple email validation */
-    const char *at = strchr(str, '@');
+    if (len == 0 || str_has_nul(str, len)) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)str[i];
+        if (c <= 0x20 || c == 0x7f) {
+            return 0;
+        }
+    }
+
+    const char *at = memchr(str, '@', len);
     if (!at || at == str || at == str + len - 1) {
         return 0;
     }
-    /* Check for multiple @ signs */
-    if (strchr(at + 1, '@')) {
+    if (memchr(at + 1, '@', (size_t)(str + len - (at + 1))) != NULL) {
+        return 0;
+    }
+
+    size_t local_len = (size_t)(at - str);
+    if (local_len == 0 || local_len > 64) {
+        return 0;
+    }
+    const char *local = str;
+    if (local[0] == '"') {
+        if (local[local_len - 1] != '"' || local_len < 2) {
+            return 0;
+        }
+        for (size_t i = 1; i + 1 < local_len; i++) {
+            unsigned char c = (unsigned char)local[i];
+            if (c == '\\') {
+                if (i + 2 >= local_len) {
+                    return 0;
+                }
+                i++;
+            } else if (c == '"') {
+                return 0;
+            }
+        }
+    } else {
+        if (local[0] == '.' || local[local_len - 1] == '.') {
+            return 0;
+        }
+        for (size_t i = 1; i < local_len; i++) {
+            if (local[i] == '.' && local[i - 1] == '.') {
+                return 0;
+            }
+        }
+        for (size_t i = 0; i < local_len; i++) {
+            unsigned char c = (unsigned char)local[i];
+            if (!(isalnum(c) || strchr("!#$%&'*+-/=?^_`{|}~.", c) != NULL)) {
+                return 0;
+            }
+        }
+    }
+
+    const char *domain = at + 1;
+    size_t domain_len = len - local_len - 1;
+    if (domain[0] == '[' && domain[domain_len - 1] == ']') {
+        if (domain_len < 3) {
+            return 0;
+        }
+        char inner[256];
+        size_t inner_len = domain_len - 2;
+        if (inner_len >= sizeof(inner)) {
+            return 0;
+        }
+        memcpy(inner, domain + 1, inner_len);
+        inner[inner_len] = '\0';
+        if (strncmp(inner, "IPv6:", 5) == 0) {
+            return validate_format_ipv6(inner + 5, inner_len - 5);
+        }
+        return validate_format_ipv4(inner, inner_len);
+    }
+    return validate_hostname_len(domain, domain_len);
+}
+
+static int validate_uri_reference_common(const char *str, size_t len, int require_scheme)
+{
+    if (str_has_nul(str, len)) {
+        return 0;
+    }
+    int seen_hash = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)str[i];
+        if (c <= 0x20 || c == 0x7f) {
+            return 0;
+        }
+        if (c >= 0x80) {
+            return 0;
+        }
+        if (c == '#') {
+            if (seen_hash) {
+                return 0;
+            }
+            seen_hash = 1;
+        }
+        if (strchr("\"<>\\^`{|}", c) != NULL) {
+            return 0;
+        }
+        if (c == '[' || c == ']') {
+            if (c == ']') {
+                return 0;
+            }
+            const char *close = memchr(str + i + 1, ']', len - i - 1);
+            if (!close || close == str + i + 1) {
+                return 0;
+            }
+            size_t inner_len = (size_t)(close - (str + i + 1));
+            const char *inner = str + i + 1;
+            int valid_literal = (inner_len >= 3 && inner[0] == 'v' &&
+                                 isxdigit((unsigned char)inner[1]) && inner[2] == '.');
+            if (!valid_literal) {
+                zend_string *tmp = zend_string_init(inner, inner_len, 0);
+                unsigned char addr[16];
+                valid_literal = inet_pton(AF_INET6, ZSTR_VAL(tmp), addr) == 1;
+                zend_string_release(tmp);
+            }
+            if (!valid_literal) {
+                return 0;
+            }
+            i = (size_t)(close - str);
+        }
+        if (c == '%') {
+            if (i + 2 >= len ||
+                !isxdigit((unsigned char)str[i + 1]) ||
+                !isxdigit((unsigned char)str[i + 2])) {
+                return 0;
+            }
+            i += 2;
+        }
+    }
+
+    int has_scheme = 0;
+    if (len > 0 && isalpha((unsigned char)str[0])) {
+        size_t i = 1;
+        while (i < len && (isalnum((unsigned char)str[i]) || str[i] == '+' || str[i] == '-' || str[i] == '.')) {
+            i++;
+        }
+        if (i < len && str[i] == ':') {
+            has_scheme = 1;
+            if (i + 1 < len && str[i + 1] == '/' && (i + 2 >= len || str[i + 2] != '/')) {
+                /* "scheme:/path" is valid; "scheme://" also valid. Nothing to reject here. */
+            }
+        } else if (require_scheme) {
+            return 0;
+        }
+    } else if (require_scheme) {
+        return 0;
+    }
+
+    if (require_scheme && !has_scheme) {
         return 0;
     }
     return 1;
@@ -1585,101 +2356,177 @@ static int validate_format_email(const char *str, size_t len)
 
 static int validate_format_uri(const char *str, size_t len)
 {
-    /* Check for scheme:// pattern */
-    const char *colon = strchr(str, ':');
-    return colon && colon > str && strncmp(colon, "://", 3) == 0;
+    return validate_uri_reference_common(str, len, 1);
+}
+
+static int validate_format_uri_reference(const char *str, size_t len)
+{
+    return validate_uri_reference_common(str, len, 0);
 }
 
 static int validate_format_date(const char *str, size_t len)
 {
-    /* YYYY-MM-DD format */
-    if (len != 10) return 0;
-    if (str[4] != '-' || str[7] != '-') return 0;
-
+    if (len != 10 || str[4] != '-' || str[7] != '-') {
+        return 0;
+    }
     int year, month, day;
-    if (sscanf(str, "%4d-%2d-%2d", &year, &month, &day) != 3) return 0;
-
-    return month >= 1 && month <= 12 && day >= 1 && day <= 31;
+    if (!parse_uint_range(str, 0, 4, 0, 9999, &year) ||
+        !parse_uint_range(str, 5, 2, 1, 12, &month) ||
+        !parse_uint_range(str, 8, 2, 1, 31, &day)) {
+        return 0;
+    }
+    static const int days_in_month[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int max_day = days_in_month[month - 1];
+    if (month == 2) {
+        int leap = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+        if (leap) {
+            max_day = 29;
+        }
+    }
+    return day <= max_day;
 }
 
 static int validate_format_time(const char *str, size_t len)
 {
-    /* HH:MM:SS format (with optional timezone) */
-    if (len < 8) return 0;
-    if (str[2] != ':' || str[5] != ':') return 0;
+    if (len < 9 || str[2] != ':' || str[5] != ':') {
+        return 0;
+    }
+    int hour, minute, second;
+    if (!parse_uint_range(str, 0, 2, 0, 23, &hour) ||
+        !parse_uint_range(str, 3, 2, 0, 59, &minute) ||
+        !parse_uint_range(str, 6, 2, 0, 60, &second)) {
+        return 0;
+    }
 
-    int hour, min, sec;
-    if (sscanf(str, "%2d:%2d:%2d", &hour, &min, &sec) != 3) return 0;
+    size_t i = 8;
+    if (i < len && str[i] == '.') {
+        i++;
+        size_t start = i;
+        while (i < len && str[i] >= '0' && str[i] <= '9') {
+            i++;
+        }
+        if (i == start) {
+            return 0;
+        }
+    }
+    if (i >= len) {
+        return 0;
+    }
+    int offset_minutes = 0;
+    if (str[i] == 'Z' || str[i] == 'z') {
+        if (i + 1 != len) {
+            return 0;
+        }
+    } else {
+        if (str[i] != '+' && str[i] != '-') {
+            return 0;
+        }
+        if (i + 6 != len || str[i + 3] != ':') {
+            return 0;
+        }
+        int off_hour, off_min;
+        if (!parse_uint_range(str, i + 1, 2, 0, 23, &off_hour) ||
+            !parse_uint_range(str, i + 4, 2, 0, 59, &off_min)) {
+            return 0;
+        }
+        offset_minutes = off_hour * 60 + off_min;
+        if (str[i] == '-') {
+            offset_minutes = -offset_minutes;
+        }
+    }
 
-    return hour >= 0 && hour <= 23 && min >= 0 && min <= 59 && sec >= 0 && sec <= 60;
+    if (second == 60) {
+        int utc_minutes = (hour * 60 + minute - offset_minutes) % (24 * 60);
+        if (utc_minutes < 0) {
+            utc_minutes += 24 * 60;
+        }
+        if (utc_minutes != 23 * 60 + 59) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static int validate_format_datetime(const char *str, size_t len)
 {
-    /* ISO 8601 date-time format */
-    if (len < 19) return 0;
-
-    const char *t = strchr(str, 'T');
-    if (!t) t = strchr(str, 't');
-    if (!t) return 0;
-
-    return validate_format_date(str, t - str) && validate_format_time(t + 1, len - (t - str) - 1);
+    if (len < 20) {
+        return 0;
+    }
+    const char *t = memchr(str, 'T', len);
+    if (!t) {
+        t = memchr(str, 't', len);
+    }
+    if (!t) {
+        return 0;
+    }
+    size_t date_len = (size_t)(t - str);
+    size_t time_len = len - date_len - 1;
+    return validate_format_date(str, date_len) && validate_format_time(t + 1, time_len);
 }
 
 static int validate_format_ipv4(const char *str, size_t len)
 {
-    int a, b, c, d;
-    char extra;
-
-    if (sscanf(str, "%d.%d.%d.%d%c", &a, &b, &c, &d, &extra) != 4) {
+    if (len == 0 || len > 15 || str_has_nul(str, len)) {
         return 0;
     }
-
-    return a >= 0 && a <= 255 && b >= 0 && b <= 255 &&
-           c >= 0 && c <= 255 && d >= 0 && d <= 255;
+    int parts = 0;
+    size_t i = 0;
+    while (i <= len) {
+        size_t start = i;
+        while (i < len && str[i] != '.') {
+            if (str[i] < '0' || str[i] > '9') {
+                return 0;
+            }
+            i++;
+        }
+        size_t part_len = i - start;
+        if (part_len == 0 || part_len > 3) {
+            return 0;
+        }
+        if (part_len > 1 && str[start] == '0') {
+            return 0;
+        }
+        int value = 0;
+        for (size_t j = start; j < i; j++) {
+            value = value * 10 + (str[j] - '0');
+        }
+        if (value > 255) {
+            return 0;
+        }
+        parts++;
+        if (i == len) {
+            break;
+        }
+        i++;
+        if (parts > 3) {
+            return 0;
+        }
+    }
+    return parts == 4;
 }
 
 static int validate_format_ipv6(const char *str, size_t len)
 {
-    /* Simplified IPv6 validation */
-    int colons = 0;
-    int double_colon = 0;
-
-    for (size_t i = 0; i < len; i++) {
-        char c = str[i];
-        if (c == ':') {
-            colons++;
-            if (i + 1 < len && str[i + 1] == ':') {
-                if (double_colon) return 0; /* Only one :: allowed */
-                double_colon = 1;
-            }
-        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
-            return 0;
-        }
+    if (len == 0 || len > 45 || str_has_nul(str, len) || memchr(str, '%', len) != NULL) {
+        return 0;
     }
-
-    return colons >= 2 && colons <= 7;
+    unsigned char addr[16];
+    zend_string *copy = zend_string_init(str, len, 0);
+    int ok = inet_pton(AF_INET6, ZSTR_VAL(copy), addr) == 1;
+    zend_string_release(copy);
+    return ok;
 }
 
 static int validate_format_hostname(const char *str, size_t len)
 {
-    if (len == 0 || len > 253) return 0;
-
-    /* Simple hostname validation */
-    for (size_t i = 0; i < len; i++) {
-        char c = str[i];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') || c == '-' || c == '.')) {
-            return 0;
-        }
+    if (str_has_nul(str, len)) {
+        return 0;
     }
-
-    return 1;
+    return validate_hostname_len(str, len);
 }
 
 static int validate_format_uuid(const char *str, size_t len)
 {
-    /* UUID format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx */
     if (len != 36) return 0;
     if (str[8] != '-' || str[13] != '-' || str[18] != '-' || str[23] != '-') return 0;
 
@@ -1706,9 +2553,10 @@ int json_schema_validate_format(zval *data, zend_string *format, json_schema_con
 
     if (zend_string_equals_literal(format, "email")) {
         valid = validate_format_email(str, len);
-    } else if (zend_string_equals_literal(format, "uri") ||
-               zend_string_equals_literal(format, "uri-reference")) {
+    } else if (zend_string_equals_literal(format, "uri")) {
         valid = validate_format_uri(str, len);
+    } else if (zend_string_equals_literal(format, "uri-reference")) {
+        valid = validate_format_uri_reference(str, len);
     } else if (zend_string_equals_literal(format, "date")) {
         valid = validate_format_date(str, len);
     } else if (zend_string_equals_literal(format, "time")) {
@@ -1743,7 +2591,7 @@ int json_schema_validate_format(zval *data, zend_string *format, json_schema_con
 int json_schema_validate_all_of(zval *data, zval *schemas, json_schema_context *ctx)
 {
     if (Z_TYPE_P(schemas) != IS_ARRAY) {
-        return 1;
+        return invalid_schema_error(schemas, ctx);
     }
 
     zval *schema;
@@ -1766,7 +2614,7 @@ int json_schema_validate_all_of(zval *data, zval *schemas, json_schema_context *
 int json_schema_validate_any_of(zval *data, zval *schemas, json_schema_context *ctx)
 {
     if (Z_TYPE_P(schemas) != IS_ARRAY) {
-        return 1;
+        return invalid_schema_error(schemas, ctx);
     }
 
     zval *schema;
@@ -1793,7 +2641,7 @@ int json_schema_validate_any_of(zval *data, zval *schemas, json_schema_context *
 int json_schema_validate_one_of(zval *data, zval *schemas, json_schema_context *ctx)
 {
     if (Z_TYPE_P(schemas) != IS_ARRAY) {
-        return 1;
+        return invalid_schema_error(schemas, ctx);
     }
 
     zval *schema;
@@ -1848,7 +2696,7 @@ int json_schema_validate_if_then_else(zval *data, zval *if_schema, zval *then_sc
     json_schema_context_truncate_errors(ctx, original_error_count);
 
     if (if_passed) {
-        if (then_schema && Z_TYPE_P(then_schema) != IS_NULL) {
+        if (then_schema) {
             if (!validate_against_schema(data, then_schema, ctx)) {
                 json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_IF_THEN_ELSE,
                     "Value matches 'if' but does not match 'then'", NULL);
@@ -1856,7 +2704,7 @@ int json_schema_validate_if_then_else(zval *data, zval *if_schema, zval *then_sc
             }
         }
     } else {
-        if (else_schema && Z_TYPE_P(else_schema) != IS_NULL) {
+        if (else_schema) {
             if (!validate_against_schema(data, else_schema, ctx)) {
                 json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_IF_THEN_ELSE,
                     "Value does not match 'if' and does not match 'else'", NULL);
@@ -1877,6 +2725,36 @@ int json_schema_validate_if_then_else(zval *data, zval *if_schema, zval *then_sc
  * pointer should include the leading "/" (e.g., "/definitions/Foo" for "#/definitions/Foo")
  * Returns NULL if resolution fails.
  */
+static int parse_pointer_array_index(const char *str, size_t len, zend_ulong *out)
+{
+    if (len == 0) {
+        return 0;
+    }
+    if (str[0] == '0') {
+        if (len == 1) {
+            *out = 0;
+            return 1;
+        }
+        return 0;
+    }
+    if (str[0] < '1' || str[0] > '9') {
+        return 0;
+    }
+    zend_ulong value = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (str[i] < '0' || str[i] > '9') {
+            return 0;
+        }
+        zend_ulong digit = (zend_ulong)(str[i] - '0');
+        if (value > (ZEND_ULONG_MAX - digit) / 10) {
+            return 0;
+        }
+        value = value * 10 + digit;
+    }
+    *out = value;
+    return 1;
+}
+
 static zval *resolve_json_pointer(zval *root, const char *pointer)
 {
     if (!root || !pointer) {
@@ -1898,20 +2776,14 @@ static zval *resolve_json_pointer(zval *root, const char *pointer)
         const char *slash = strchr(ptr, '/');
         size_t segment_len = slash ? (size_t)(slash - ptr) : strlen(ptr);
 
-        char segment[256];
-        if (segment_len >= sizeof(segment)) {
-            return NULL;
-        }
-        strncpy(segment, ptr, segment_len);
-        segment[segment_len] = '\0';
+        char *segment = emalloc(segment_len + 1);
 
         /* Decode percent-encoding first, then JSON Pointer escapes */
-        char *src = segment;
+        const char *src = ptr;
+        const char *end = ptr + segment_len;
         char *dst = segment;
-
-        /* Decode percent-encoding */
-        while (*src) {
-            if (*src == '%' && src[1] != '\0' && src[2] != '\0' &&
+        while (src < end) {
+            if (*src == '%' && (end - src) >= 3 &&
                 isxdigit((unsigned char)src[1]) && isxdigit((unsigned char)src[2])) {
                 int high = (src[1] >= 'a') ? (src[1] - 'a' + 10) : ((src[1] >= 'A') ? (src[1] - 'A' + 10) : (src[1] - '0'));
                 int low = (src[2] >= 'a') ? (src[2] - 'a' + 10) : ((src[2] >= 'A') ? (src[2] - 'A' + 10) : (src[2] - '0'));
@@ -1921,13 +2793,13 @@ static zval *resolve_json_pointer(zval *root, const char *pointer)
                 *dst++ = *src++;
             }
         }
-        *dst = '\0';
+        size_t decoded_len = (size_t)(dst - segment);
 
         /* Decode JSON Pointer escapes (~0 = ~, ~1 = /) */
         src = segment;
         dst = segment;
-        while (*src) {
-            if (*src == '~') {
+        while (src < segment + decoded_len) {
+            if (*src == '~' && (src + 1) < segment + decoded_len) {
                 if (src[1] == '0') {
                     *dst++ = '~';
                     src += 2;
@@ -1941,23 +2813,30 @@ static zval *resolve_json_pointer(zval *root, const char *pointer)
                 *dst++ = *src++;
             }
         }
-        *dst = '\0';
+        decoded_len = (size_t)(dst - segment);
+        segment[decoded_len] = '\0';
 
         if (Z_TYPE_P(current) == IS_ARRAY) {
-            zval *next = zend_hash_str_find(Z_ARRVAL_P(current), segment, strlen(segment));
+            if (decoded_len == JSON_SCHEMA_EMPTY_OBJECT_KEY_LEN &&
+                memcmp(segment, json_schema_empty_object_key, JSON_SCHEMA_EMPTY_OBJECT_KEY_LEN) == 0) {
+                efree(segment);
+                return NULL;
+            }
+            HashTable *ht = Z_ARRVAL_P(current);
+            zval *next = zend_hash_str_find(ht, segment, decoded_len);
             if (!next) {
-                /* Try numeric index */
-                char *end;
-                zend_long idx = strtol(segment, &end, 10);
-                if (segment_len > 0 && *end == '\0') {
-                    next = zend_hash_index_find(Z_ARRVAL_P(current), idx);
+                zend_ulong idx;
+                if (parse_pointer_array_index(segment, decoded_len, &idx)) {
+                    next = zend_hash_index_find(ht, idx);
                 }
             }
+            efree(segment);
             if (!next) {
                 return NULL;
             }
             current = next;
         } else {
+            efree(segment);
             return NULL;
         }
 
@@ -2029,7 +2908,11 @@ static void json_schema_context_index_schema_map_values(json_schema_context *ctx
     }
 
     zval *schema;
-    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(schemas), schema) {
+    zend_string *key;
+    ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(schemas), key, schema) {
+        if (is_schema_marker_key(key)) {
+            continue;
+        }
         json_schema_context_index_schema_child(ctx, schema, base_uri, depth);
     } ZEND_HASH_FOREACH_END();
 }
@@ -2045,8 +2928,7 @@ static void json_schema_context_index_schema_array_or_schema(json_schema_context
         return;
     }
 
-    zval *first = zend_hash_index_find(Z_ARRVAL_P(schemas), 0);
-    if (first && (Z_TYPE_P(first) == IS_ARRAY || Z_TYPE_P(first) == IS_TRUE || Z_TYPE_P(first) == IS_FALSE)) {
+    if (!is_schema_object_array(schemas) && zend_array_is_list(Z_ARRVAL_P(schemas))) {
         json_schema_context_index_schema_map_values(ctx, schemas, base_uri, depth);
         return;
     }
@@ -2061,8 +2943,14 @@ static void json_schema_context_index_dependencies(json_schema_context *ctx, zva
     }
 
     zval *dependency;
-    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(dependencies), dependency) {
-        if (Z_TYPE_P(dependency) == IS_ARRAY) {
+    zend_string *dep_key;
+    ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(dependencies), dep_key, dependency) {
+        if (is_schema_marker_key(dep_key)) {
+            continue;
+        }
+        if (Z_TYPE_P(dependency) == IS_ARRAY &&
+            !is_schema_object_array(dependency) &&
+            zend_array_is_list(Z_ARRVAL_P(dependency))) {
             zval *first = zend_hash_index_find(Z_ARRVAL_P(dependency), 0);
             if (first && Z_TYPE_P(first) == IS_STRING) {
                 continue;
@@ -2146,6 +3034,22 @@ static void json_schema_context_index_schema(json_schema_context *ctx, zval *sch
     zend_string_release(current_base);
 }
 
+static void resolved_schema_dtor(zval *zv)
+{
+    zval *schema = Z_PTR_P(zv);
+    zval_ptr_dtor(schema);
+    efree(schema);
+}
+
+/* Each document lives in its own allocation because the registry keeps pointers to it, which a rehash would invalidate */
+static zval *store_resolved_schema(json_schema_context *ctx, zend_string *doc_uri, zval *schema)
+{
+    zval *stored = emalloc(sizeof(zval));
+    ZVAL_COPY_VALUE(stored, schema);
+    zend_hash_update_ptr(ctx->resolved_schemas, doc_uri, stored);
+    return stored;
+}
+
 static zval *json_schema_resolver_fetch(json_schema_context *ctx, zend_string *doc_uri, zend_string *source_base, zend_string *raw_ref)
 {
     if (Z_TYPE(ctx->ref_resolver) == IS_UNDEF) {
@@ -2154,12 +3058,15 @@ static zval *json_schema_resolver_fetch(json_schema_context *ctx, zend_string *d
 
     if (!ctx->resolved_schemas) {
         ALLOC_HASHTABLE(ctx->resolved_schemas);
-        zend_hash_init(ctx->resolved_schemas, 8, NULL, ZVAL_PTR_DTOR, 0);
+        zend_hash_init(ctx->resolved_schemas, 8, NULL, resolved_schema_dtor, 0);
     }
 
-    zval *cached = zend_hash_find(ctx->resolved_schemas, doc_uri);
+    zval *cached = zend_hash_find_ptr(ctx->resolved_schemas, doc_uri);
     if (cached) {
         return cached;
+    }
+    if (ctx->unresolved_schemas && zend_hash_exists(ctx->unresolved_schemas, doc_uri)) {
+        return NULL;
     }
 
     zval retval;
@@ -2182,29 +3089,47 @@ static zval *json_schema_resolver_fetch(json_schema_context *ctx, zend_string *d
         fci.params = params;
         fci.retval = &retval;
 
-        if (zend_call_function(&fci, &fcc) == SUCCESS) {
-            if (Z_TYPE(retval) == IS_ARRAY || Z_TYPE(retval) == IS_OBJECT) {
-                zval normalized;
-                schema_value_to_array(&retval, &normalized, 0);
-                zval_ptr_dtor(&retval);
-                zend_hash_update(ctx->resolved_schemas, doc_uri, &normalized);
-                external_schema = zend_hash_find(ctx->resolved_schemas, doc_uri);
+        if (zend_call_function(&fci, &fcc) == SUCCESS && !EG(exception)) {
+            zval *result = &retval;
+            ZVAL_DEREF(result);
+            zval normalized;
+            if ((Z_TYPE_P(result) == IS_ARRAY || is_std_object(result))
+                && schema_to_array(&normalized, result, 0) == SUCCESS) {
+                external_schema = store_resolved_schema(ctx, doc_uri, &normalized);
                 json_schema_context_index_schema(ctx, external_schema, doc_uri, 1, 0);
-                ZVAL_UNDEF(&retval);
-            } else if (Z_TYPE(retval) == IS_TRUE || Z_TYPE(retval) == IS_FALSE) {
-                zend_hash_update(ctx->resolved_schemas, doc_uri, &retval);
-                external_schema = zend_hash_find(ctx->resolved_schemas, doc_uri);
+                if (!Z_ISUNDEF(retval)) {
+                    zval_ptr_dtor(&retval);
+                    ZVAL_UNDEF(&retval);
+                }
+            } else if (Z_TYPE_P(result) == IS_TRUE || Z_TYPE_P(result) == IS_FALSE) {
+                zval bool_copy = *result;
+                external_schema = store_resolved_schema(ctx, doc_uri, &bool_copy);
                 json_schema_context_index_schema(ctx, external_schema, doc_uri, 1, 0);
-                ZVAL_UNDEF(&retval);
+                if (!Z_ISUNDEF(retval)) {
+                    zval_ptr_dtor(&retval);
+                    ZVAL_UNDEF(&retval);
+                }
             } else if (!Z_ISUNDEF(retval)) {
                 zval_ptr_dtor(&retval);
+                ZVAL_UNDEF(&retval);
             }
+        } else if (!Z_ISUNDEF(retval)) {
+            zval_ptr_dtor(&retval);
+            ZVAL_UNDEF(&retval);
         }
     }
 
     zval_ptr_dtor(&params[0]);
     zval_ptr_dtor(&params[1]);
     zval_ptr_dtor(&params[2]);
+
+    if (!external_schema && !EG(exception)) {
+        if (!ctx->unresolved_schemas) {
+            ALLOC_HASHTABLE(ctx->unresolved_schemas);
+            zend_hash_init(ctx->unresolved_schemas, 8, NULL, NULL, 0);
+        }
+        zend_hash_add_empty_element(ctx->unresolved_schemas, doc_uri);
+    }
 
     return external_schema;
 }
@@ -2221,16 +3146,6 @@ static zval *json_schema_resolve_full_uri(zend_string *full_uri, zend_string *so
 
     if (!doc_schema && Z_TYPE(ctx->ref_resolver) != IS_UNDEF) {
         doc_schema = json_schema_resolver_fetch(ctx, doc_uri, source_base, raw_ref);
-        if (!doc_schema) {
-            zend_string *raw_doc = uri_without_fragment(raw_ref);
-            if (!zend_string_equals(raw_doc, doc_uri)) {
-                doc_schema = json_schema_resolver_fetch(ctx, raw_doc, source_base, raw_ref);
-                if (doc_schema) {
-                    json_schema_context_index_schema(ctx, doc_schema, doc_uri, 1, 0);
-                }
-            }
-            zend_string_release(raw_doc);
-        }
     }
 
     if (!doc_schema) {
@@ -2252,6 +3167,11 @@ static zval *json_schema_resolve_full_uri(zend_string *full_uri, zend_string *so
     zval *resolved = NULL;
     if (ZSTR_VAL(fragment)[0] == '/') {
         resolved = resolve_json_pointer(doc_schema, ZSTR_VAL(fragment));
+        if (resolved && !registry_has_schema_base(ctx, resolved)) {
+            /* Ensure base URIs are registered for subschemas reached through custom containers (e.g. OpenAPI components). */
+            zend_string *doc_base = registry_get_schema_base(ctx, doc_schema);
+            json_schema_context_index_schema(ctx, resolved, doc_base ? doc_base : doc_uri, 0, 0);
+        }
     } else {
         resolved = registry_get_uri(ctx, full_uri);
     }
@@ -2334,13 +3254,6 @@ int json_schema_validate_type(zval *data, zval *schema, json_schema_context *ctx
 
     /* Single type */
     if (Z_TYPE_P(type) == IS_STRING) {
-        /* Type coercion if enabled */
-        if (ctx->check_mode & JSON_SCHEMA_CHECK_MODE_COERCE_TYPES) {
-            if (!json_schema_is_type(data, Z_STRVAL_P(type))) {
-                json_schema_coerce_type(data, Z_STRVAL_P(type));
-            }
-        }
-
         if (!json_schema_is_type(data, Z_STRVAL_P(type))) {
             zend_string *actual_type = json_schema_get_type_name(data);
             char msg[256];
@@ -2361,15 +3274,19 @@ int json_schema_validate_type(zval *data, zval *schema, json_schema_context *ctx
 
 static int validate_against_schema(zval *data, zval *schema, json_schema_context *ctx)
 {
+    if (UNEXPECTED(EG(exception))) {
+        return 0;
+    }
+    ZVAL_DEREF(data);
+    ZVAL_DEREF(schema);
+
     /* Check recursion depth limit */
     if (ctx->depth >= ctx->max_depth) {
         json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_TYPE_MISMATCH,
             "Maximum validation depth exceeded (possible circular reference)", NULL);
-        return 0;
+        return keep_fatal_error(ctx);
     }
     ctx->depth++;
-
-    int result = 1;
 
     /* Handle boolean schemas (Draft-06+) */
     if (Z_TYPE_P(schema) == IS_TRUE) {
@@ -2384,8 +3301,9 @@ static int validate_against_schema(zval *data, zval *schema, json_schema_context
     }
 
     if (Z_TYPE_P(schema) != IS_ARRAY) {
+        invalid_schema_error(schema, ctx);
         ctx->depth--;
-        return 1; /* Empty schema validates everything */
+        return 0;
     }
 
     HashTable *schema_ht = Z_ARRVAL_P(schema);
@@ -2400,6 +3318,36 @@ static int validate_against_schema(zval *data, zval *schema, json_schema_context
         }
         ctx->depth--;
         return valid; /* Draft4-7: sibling keywords are ignored */
+    }
+
+    /* Coerce a temporary value rather than mutating the caller's data (COW/OPcache safe). */
+    zval coerced;
+    if ((ctx->check_mode & JSON_SCHEMA_CHECK_MODE_COERCE_TYPES) && Z_TYPE_P(data) == IS_STRING) {
+        zval *type_val = zend_hash_str_find(schema_ht, "type", 4);
+        if (type_val) {
+            ZVAL_DEREF(type_val);
+            if (Z_TYPE_P(type_val) == IS_STRING &&
+                json_schema_coerce_type(data, Z_STRVAL_P(type_val), &coerced)) {
+                data = &coerced;
+            } else if (Z_TYPE_P(type_val) == IS_ARRAY) {
+                int already_matches = 0;
+                zval *t;
+                ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(type_val), t) {
+                    if (Z_TYPE_P(t) == IS_STRING && json_schema_is_type(data, Z_STRVAL_P(t))) {
+                        already_matches = 1;
+                        break;
+                    }
+                } ZEND_HASH_FOREACH_END();
+                if (!already_matches) {
+                    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(type_val), t) {
+                        if (Z_TYPE_P(t) == IS_STRING && json_schema_coerce_type(data, Z_STRVAL_P(t), &coerced)) {
+                            data = &coerced;
+                            break;
+                        }
+                    } ZEND_HASH_FOREACH_END();
+                }
+            }
+        }
     }
 
     /* Type validation */
@@ -2462,8 +3410,7 @@ static int validate_against_schema(zval *data, zval *schema, json_schema_context
         val = zend_hash_str_find(schema_ht, "minimum", 7);
         if (val && (Z_TYPE_P(val) == IS_LONG || Z_TYPE_P(val) == IS_DOUBLE)) {
             zval *exclusive = zend_hash_str_find(schema_ht, "exclusiveMinimum", 16);
-            zend_bool is_exclusive = exclusive && (Z_TYPE_P(exclusive) == IS_TRUE ||
-                (Z_TYPE_P(exclusive) == IS_LONG && Z_LVAL_P(exclusive)));
+            zend_bool is_exclusive = exclusive && Z_TYPE_P(exclusive) == IS_TRUE;
             if (!json_schema_validate_minimum(data, val, is_exclusive, ctx)) {
                 valid = 0;
             }
@@ -2480,8 +3427,7 @@ static int validate_against_schema(zval *data, zval *schema, json_schema_context
         val = zend_hash_str_find(schema_ht, "maximum", 7);
         if (val && (Z_TYPE_P(val) == IS_LONG || Z_TYPE_P(val) == IS_DOUBLE)) {
             zval *exclusive = zend_hash_str_find(schema_ht, "exclusiveMaximum", 16);
-            zend_bool is_exclusive = exclusive && (Z_TYPE_P(exclusive) == IS_TRUE ||
-                (Z_TYPE_P(exclusive) == IS_LONG && Z_LVAL_P(exclusive)));
+            zend_bool is_exclusive = exclusive && Z_TYPE_P(exclusive) == IS_TRUE;
             if (!json_schema_validate_maximum(data, val, is_exclusive, ctx)) {
                 valid = 0;
             }
@@ -2535,10 +3481,11 @@ static int validate_against_schema(zval *data, zval *schema, json_schema_context
             zend_ulong idx = 0;
 
             if (Z_TYPE_P(val) == IS_ARRAY) {
-                /* Check if it's a schema or tuple validation */
-                zval *first = zend_hash_index_find(Z_ARRVAL_P(val), 0);
-
-                if (first && (Z_TYPE_P(first) == IS_ARRAY || Z_TYPE_P(first) == IS_TRUE || Z_TYPE_P(first) == IS_FALSE)) {
+                /* A list of schemas is tuple validation; an object is a single schema.
+                 * PHP arrays cannot distinguish {} from [] in array-decoded schemas, so keep the legacy
+                 * single-schema behavior for empty arrays unless the source schema was an object. */
+                if (!is_schema_object_array(val) && zend_array_is_list(Z_ARRVAL_P(val)) &&
+                    (zend_hash_num_elements(Z_ARRVAL_P(val)) > 0 || is_schema_object_array(schema))) {
                     /* Tuple validation - items is an array of schemas */
                     zend_ulong items_count = zend_hash_num_elements(Z_ARRVAL_P(val));
 
@@ -2568,6 +3515,8 @@ static int validate_against_schema(zval *data, zval *schema, json_schema_context
                                         valid = 0;
                                     }
                                     json_schema_context_pop_path(ctx);
+                                } else if (Z_TYPE_P(additional_items) != IS_TRUE) {
+                                    valid = invalid_schema_error(additional_items, ctx);
                                 }
                                 /* true or not present = allow any additional items */
                             }
@@ -2592,6 +3541,8 @@ static int validate_against_schema(zval *data, zval *schema, json_schema_context
                         "Array items are not allowed", NULL);
                     valid = 0;
                 }
+            } else if (Z_TYPE_P(val) != IS_TRUE) {
+                valid = invalid_schema_error(val, ctx);
             }
             /* items: true - all items allowed (default) */
         }
@@ -2633,23 +3584,36 @@ static int validate_against_schema(zval *data, zval *schema, json_schema_context
         zval *pattern_properties = zend_hash_str_find(schema_ht, "patternProperties", 17);
         zval *additional_properties = zend_hash_str_find(schema_ht, "additionalProperties", 20);
 
+        if (properties && Z_TYPE_P(properties) != IS_ARRAY) {
+            valid = invalid_schema_error(properties, ctx);
+        }
+        if (pattern_properties && Z_TYPE_P(pattern_properties) != IS_ARRAY) {
+            valid = invalid_schema_error(pattern_properties, ctx);
+        }
+
         /* Run if any of properties, patternProperties, or additionalProperties are present */
         if ((properties && Z_TYPE_P(properties) == IS_ARRAY) ||
             (pattern_properties && Z_TYPE_P(pattern_properties) == IS_ARRAY) ||
             additional_properties) {
 
-            HashTable *data_ht = (Z_TYPE_P(data) == IS_ARRAY) ? Z_ARRVAL_P(data) : Z_OBJPROP_P(data);
-            zend_string *key;
+            HashTable *data_ht = (Z_TYPE_P(data) == IS_ARRAY) ? Z_ARRVAL_P(data) : get_object_properties_ht(data);
+            if (!data_ht) {
+                goto properties_done;
+            }
+            zend_string *raw_key;
+            zend_ulong idx;
             zval *prop_val;
 
-            ZEND_HASH_FOREACH_STR_KEY_VAL(data_ht, key, prop_val) {
-                if (!key) continue;
-
+            ZEND_HASH_FOREACH_KEY_VAL_IND(data_ht, idx, raw_key, prop_val) {
+                if (Z_TYPE_P(prop_val) == IS_UNDEF || is_mangled_non_public_key(data, raw_key)) {
+                    continue;
+                }
+                zend_string *key = property_name(raw_key, idx);
                 int matched = 0;
 
                 /* Check properties */
                 if (properties && Z_TYPE_P(properties) == IS_ARRAY) {
-                    zval *prop_schema = zend_hash_find(Z_ARRVAL_P(properties), key);
+                    zval *prop_schema = zend_symtable_find(Z_ARRVAL_P(properties), key);
                     if (prop_schema) {
                         json_schema_context_push_path(ctx, ZSTR_VAL(key));
                         if (!validate_against_schema(prop_val, prop_schema, ctx)) {
@@ -2662,26 +3626,30 @@ static int validate_against_schema(zval *data, zval *schema, json_schema_context
 
                 /* Pattern properties */
                 if (pattern_properties && Z_TYPE_P(pattern_properties) == IS_ARRAY) {
-                    zend_string *pattern;
+                    zend_string *raw_pattern;
+                    zend_ulong pattern_idx;
                     zval *pattern_schema;
 
-                    ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(pattern_properties), pattern, pattern_schema) {
-                        if (!pattern) continue;
+                    ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(pattern_properties), pattern_idx, raw_pattern, pattern_schema) {
+                        if (is_schema_marker_key(raw_pattern)) {
+                            continue;
+                        }
+                        zend_string *pattern = property_name(raw_pattern, pattern_idx);
+                        zend_string *regex_str = json_schema_build_pcre_pattern(pattern);
+                        zend_string_release(pattern);
+                        pcre_cache_entry *pce = regex_str ? json_schema_compile_pattern(regex_str) : NULL;
+                        if (regex_str) {
+                            zend_string_release(regex_str);
+                        }
 
-                        smart_str regex = {0};
-                        smart_str_appendc(&regex, '/');
-                        smart_str_append(&regex, pattern);
-                        smart_str_appendc(&regex, '/');
-                        smart_str_appendc(&regex, 'u');
-                        smart_str_0(&regex);
-
-                        zend_string *regex_str = smart_str_extract(&regex);
-                        pcre_cache_entry *pce = pcre_get_compiled_regex_cache(regex_str);
-                        zend_string_release(regex_str);
-
-                        if (pce) {
+                        if (!pce) {
+                            json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_PATTERN_MISMATCH,
+                                "Invalid regular expression pattern", NULL);
+                            valid = keep_fatal_error(ctx);
+                        } else {
                             zval matches, retval;
                             ZVAL_UNDEF(&matches);
+                            ZVAL_UNDEF(&retval);
 
 #if PHP_VERSION_ID >= 80400
                             php_pcre_match_impl(pce, key, &retval, &matches, 0, 0, 0);
@@ -2689,7 +3657,11 @@ static int validate_against_schema(zval *data, zval *schema, json_schema_context
                             php_pcre_match_impl(pce, key, &retval, &matches, 0, 0, 0, 0);
 #endif
 
-                            if (Z_LVAL(retval) > 0) {
+                            if (Z_TYPE(retval) != IS_LONG) {
+                                json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_PATTERN_MISMATCH,
+                                    "Regular expression evaluation failed", ZSTR_VAL(key));
+                                valid = 0;
+                            } else if (Z_LVAL(retval) > 0) {
                                 json_schema_context_push_path(ctx, ZSTR_VAL(key));
                                 if (!validate_against_schema(prop_val, pattern_schema, ctx)) {
                                     valid = 0;
@@ -2699,6 +3671,9 @@ static int validate_against_schema(zval *data, zval *schema, json_schema_context
                             }
 
                             zval_ptr_dtor(&matches);
+                            if (!Z_ISUNDEF(retval)) {
+                                zval_ptr_dtor(&retval);
+                            }
                         }
                     } ZEND_HASH_FOREACH_END();
                 }
@@ -2716,9 +3691,13 @@ static int validate_against_schema(zval *data, zval *schema, json_schema_context
                             valid = 0;
                         }
                         json_schema_context_pop_path(ctx);
+                    } else if (Z_TYPE_P(additional_properties) != IS_TRUE) {
+                        valid = invalid_schema_error(additional_properties, ctx);
                     }
                 }
+                zend_string_release(key);
             } ZEND_HASH_FOREACH_END();
+            properties_done: ;
         }
 
         /* Property names validation (Draft-06+) */
@@ -2783,6 +3762,16 @@ static int validate_against_schema(zval *data, zval *schema, json_schema_context
 
 int json_schema_validate(zval *data, zval *schema, json_schema_context *ctx)
 {
+    ZVAL_DEREF(schema);
+    if (Z_TYPE_P(schema) == IS_ARRAY || is_std_object(schema)) {
+        if (schema_to_array(&ctx->schema_copy, schema, 0) == FAILURE) {
+            json_schema_context_add_error(ctx, JSON_SCHEMA_ERROR_TYPE_MISMATCH,
+                "Maximum validation depth exceeded (possible circular reference)", NULL);
+            return 0;
+        }
+        schema = &ctx->schema_copy;
+    }
+
     /* Store root schema for $ref resolution */
     ctx->root_schema = schema;
 
@@ -2792,16 +3781,5 @@ int json_schema_validate(zval *data, zval *schema, json_schema_context *ctx)
     json_schema_context_index_schema(ctx, schema, root_base, 1, 0);
     zend_string_release(root_base);
 
-    /* Handle definitions/defs */
-    if (Z_TYPE_P(schema) == IS_ARRAY) {
-        zval *defs = zend_hash_str_find(Z_ARRVAL_P(schema), "definitions", 11);
-        if (!defs) {
-            defs = zend_hash_str_find(Z_ARRVAL_P(schema), "$defs", 5);
-        }
-        if (defs && Z_TYPE_P(defs) == IS_ARRAY) {
-            ctx->definitions = Z_ARRVAL_P(defs);
-        }
-    }
-
-    return validate_against_schema(data, schema, ctx);
+    return report_fatal_error(ctx, validate_against_schema(data, schema, ctx));
 }

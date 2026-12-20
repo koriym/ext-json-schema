@@ -5,7 +5,7 @@ json_schema
 --FILE--
 <?php
 
-$validator = new JsonSchema\Validator();
+$validator = new JsonSchema\Ext\Validator();
 
 // Test 1: Resolver returning null
 echo "Test 1: Resolver returning null\n";
@@ -33,13 +33,21 @@ $validator->setRefResolver(function(string $uri, string $baseUri) {
 $result = $validator->validate($data, $schema);
 echo "Integer return handled: " . (!$result ? "PASS" : "FAIL") . "\n";
 
-// Test 4: Resolver returning invalid non-array value (boolean)
+// Test 4: Resolver returning a boolean schema
 echo "\nTest 4: Resolver returning boolean\n";
 $validator->setRefResolver(function(string $uri, string $baseUri) {
     return true;
 });
-$result = $validator->validate($data, $schema);
-echo "Boolean schema accepted: " . ($result ? "PASS" : "FAIL") . "\n";
+echo "True schema accepts: " . ($validator->validate($data, $schema) ? "PASS" : "FAIL") . "\n";
+$validator->setRefResolver(function(string $uri, string $baseUri) {
+    return false;
+});
+echo "False schema rejects: " . (!$validator->validate($data, $schema) ? "PASS" : "FAIL") . "\n";
+echo "Error: " . $validator->getErrors()[0]['message'] . "\n";
+$validator->setRefResolver(function(string $uri, string $baseUri) {
+    return true;
+});
+echo "Fragment into boolean unresolved: " . (!$validator->validate($data, ['$ref' => 'x.json#/a']) ? "PASS" : "FAIL") . "\n";
 
 // Test 5: Resolver throwing exception
 echo "\nTest 5: Resolver throwing exception\n";
@@ -91,6 +99,19 @@ $schema = ['$ref' => 'external.json'];
 $result = $validator->validate($data, $schema);
 echo "Cleared resolver handled: " . (!$result ? "PASS" : "FAIL") . "\n";
 
+// Test 8: $ref into the first of many resolved documents
+echo "\nTest 8: Ref into an earlier of many documents\n";
+$props = [];
+foreach (range('a', 'p') as $name) {
+    $props[$name] = ['$ref' => "$name.json"];
+}
+$props['back'] = ['$ref' => 'a.json#/definitions/n'];
+$options = ['resolver' => fn(string $uri) => ['definitions' => ['n' => ['type' => 'integer']]]];
+$data = array_fill_keys(array_keys($props), 1);
+echo "Valid data: " . (json_schema_validate($data, ['properties' => $props], 1, $options) ? "PASS" : "FAIL") . "\n";
+$data['back'] = 'x';
+echo "Invalid data rejected: " . (!json_schema_validate($data, ['properties' => $props], 1, $options) ? "PASS" : "FAIL") . "\n";
+
 echo "\nAll edge case tests completed!\n";
 ?>
 --EXPECT--
@@ -104,7 +125,10 @@ Test 3: Resolver returning integer
 Integer return handled: PASS
 
 Test 4: Resolver returning boolean
-Boolean schema accepted: PASS
+True schema accepts: PASS
+False schema rejects: PASS
+Error: Schema is false, validation always fails
+Fragment into boolean unresolved: PASS
 
 Test 5: Resolver throwing exception
 Exception propagated: Resolver error
@@ -115,5 +139,9 @@ Invalid type rejected: PASS
 
 Test 7: Clear resolver with null
 Cleared resolver handled: PASS
+
+Test 8: Ref into an earlier of many documents
+Valid data: PASS
+Invalid data rejected: PASS
 
 All edge case tests completed!

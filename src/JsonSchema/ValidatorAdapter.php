@@ -40,6 +40,10 @@ class ValidatorAdapter extends BaseConstraint
         $this->peclAvailable = extension_loaded('json_schema');
     }
 
+    private const NATIVE_SUPPORTED_MODES =
+        Constraint::CHECK_MODE_NORMAL
+        | Constraint::CHECK_MODE_DISABLE_FORMAT;
+
     /**
      * Validates the given data against the schema
      *
@@ -57,25 +61,23 @@ class ValidatorAdapter extends BaseConstraint
             return self::ERROR_NONE;
         }
 
-        // Use PECL extension if available
-        if ($this->peclAvailable) {
-            return $this->validateWithPecl($value, $schema);
+        $mode = $checkMode ?? Constraint::CHECK_MODE_NORMAL;
+
+        // Use the native extension for non-mutating check modes; delegate mutating/pure-PHP-only
+        // modes (coercion writeback, defaults, schema validation, jsonrainbow exceptions) to jsonrainbow/json-schema.
+        if ($this->peclAvailable && ($mode & ~self::NATIVE_SUPPORTED_MODES) === 0) {
+            return $this->validateWithPecl($value, $schema, $mode);
         }
 
-        // Fallback to parent implementation (pure PHP)
-        return parent::validate($value, $schema, $checkMode); // @codeCoverageIgnore
+        return $this->validateWithPurePhp($value, $schema, $checkMode);
     }
 
     /**
-     * Validate using the PECL extension
+     * Validate using the native json_schema extension
      */
-    private function validateWithPecl(&$value, $schema): int
+    private function validateWithPecl(&$value, $schema, int $checkMode): int
     {
-        // Convert schema to array if it's an object
-        $schemaArray = $this->toArray($schema);
-
-        // Perform validation and get errors in a single call
-        $result = \json_schema_validate_with_errors($value, $schemaArray);
+        $result = \json_schema_validate_with_errors($value, $schema, $checkMode);
 
         if (!$result['valid']) {
             foreach ($result['errors'] as $error) {
@@ -86,6 +88,18 @@ class ValidatorAdapter extends BaseConstraint
         }
 
         return self::ERROR_NONE;
+    }
+
+    /**
+     * Fallback to pure PHP jsonrainbow/json-schema validator
+     */
+    private function validateWithPurePhp(&$value, $schema, ?int $checkMode): int
+    {
+        $validator = new Validator($this->factory);
+        $errorMask = $validator->validate($value, $schema, $checkMode);
+        $this->addErrors($validator->getErrors());
+
+        return $errorMask;
     }
 
     /**
@@ -100,20 +114,6 @@ class ValidatorAdapter extends BaseConstraint
             'constraint' => $error['constraint'] ?? '',
             'context' => self::ERROR_DOCUMENT_VALIDATION,
         ]]);
-    }
-
-    /**
-     * Convert object/array to array recursively
-     */
-    private function toArray($data)
-    {
-        if (is_object($data)) {
-            $data = get_object_vars($data);
-        }
-        if (is_array($data)) {
-            return array_map([$this, 'toArray'], $data);
-        }
-        return $data;
     }
 
     /**
